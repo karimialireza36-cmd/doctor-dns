@@ -3095,7 +3095,7 @@ exit 0
 ##
 ##      demonware.net          lsg, genesis.stun, loginservice
 ##
-##    Four Demonware names are the exception, and are routed on purpose
+##    Five Demonware names are the exception, and are routed on purpose
 ##    (domains.txt, the Call of Duty "cod-https" group): they are plain HTTPS
 ##    on 443 - consent, the title's object stores and the version check - and
 ##    since October 2026 they answer an Iranian address with 403, so the game
@@ -3105,6 +3105,9 @@ exit 0
 ##
 ##      user-consent.prod.demonware.net
 ##      objectstore-publishers-cod.prod.demonware.net
+##      objectstore-publishers-rex.prod.demonware.net (Warzone's publisher
+##        files, Google Cloud: from Iran "Google-Edge-Cache: forbidden",
+##        seen November 2026)
 ##      objectstore-cloud-prod-rex.egcp.demonware.net
 ##      rex-gvs.prod.demonware.net
 ##
@@ -3360,10 +3363,20 @@ exit 0
 #    # Forward these over HTTP instead of redirecting. Scoped to the console
 #    # domains deliberately: the relay's port 80 is open to the internet, and a
 #    # forward proxy that accepted any Host would be an open proxy.
+#    #
+#    # Call of Duty's On-Demand Texture Streaming is the same case (lab branch,
+#    # karimialireza36-cmd/doctor-dns): a PS5 fetches its chunks as plain HTTP
+#    # GETs from cod-assets.cdn.callofduty.com (/ps5/iw9_3/...), routed with
+#    # callofduty.com. Redirected, every chunk got this file's 301 and the
+#    # console never follows it, so in Warzone the Operator skin previews and
+#    # most Calling Cards stayed blank or low-resolution while the equipped
+#    # skin, shipped with the game, showed fine. Forwarded, the same chunk comes
+#    # back 200 with its full body (230942 bytes, PS5 in Tehran, November 2026).
+#    # Only the CDN under cdn.callofduty.com - not callofduty.com itself.
 #    server {
 #        listen 80;
 #        listen [::]:80;
-#        server_name ~^.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com)$;
+#        server_name ~^.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com)$;
 #        # The relays this exit serves, one allow line each: written by the
 #        # installer and rewritten by the admin panel when a relay is added
 #        # or taken off - so a second relay no longer means re-running the
@@ -15041,7 +15054,7 @@ exit 0
 #
 #
 ## The names the exit forwards on port 80: its server_name there, the same.
-#CONSOLE_HTTP = re.compile(r"^.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com)$")
+#CONSOLE_HTTP = re.compile(r"^.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com)$")
 #
 #
 #def check_host(host, address=None):
@@ -26698,7 +26711,7 @@ exit 0
 #
 #
 ## The names the exit forwards on port 80: its server_name there, the same.
-#CONSOLE_HTTP = re.compile(r"^.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com)$")
+#CONSOLE_HTTP = re.compile(r"^.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com)$")
 #
 #
 #def check_host(host, address=None):
@@ -38007,6 +38020,7 @@ exit 0
 #oaiusercontent.com
 #objectstore-cloud-prod-rex.egcp.demonware.net
 #objectstore-publishers-cod.prod.demonware.net
+#objectstore-publishers-rex.prod.demonware.net
 #offworldindustries.com
 #ollama.com
 #oncehuman.game
@@ -38539,10 +38553,11 @@ exit 0
 #        {
 #          "key": "cod-https",
 #          "label": "Call of Duty — دانلود و مجوز",
-#          "note": "فقط این چهار نام از Demonware روی ۴۴۳ هستند و از ایران ۴۰۳ می‌گیرند؛ بقیهٔ Demonware (لابی و STUN) مستقیم می‌ماند",
+#          "note": "فقط این پنج نام از Demonware روی ۴۴۳ هستند و از ایران ۴۰۳ می‌گیرند؛ بقیهٔ Demonware (لابی و STUN) مستقیم می‌ماند",
 #          "domains": [
 #            "objectstore-cloud-prod-rex.egcp.demonware.net",
 #            "objectstore-publishers-cod.prod.demonware.net",
+#            "objectstore-publishers-rex.prod.demonware.net",
 #            "rex-gvs.prod.demonware.net",
 #            "user-consent.prod.demonware.net"
 #          ]
@@ -43730,7 +43745,7 @@ exit 0
 #"فقط از این آدرس‌ها (اختیاری، با ویرگول جدا)": "Only from these addresses (optional, separated by commas)",
 #"فقط از قالب‌های تیک‌خورده": "Only the ticked templates",
 #"فقط اولین خرید": "First purchase only",
-#"فقط این چهار نام از Demonware روی ۴۴۳ هستند و از ایران ۴۰۳ می‌گیرند؛ بقیهٔ Demonware (لابی و STUN) مستقیم می‌ماند": "Only these four Demonware names are on 443 and get 403 from Iran; the rest of Demonware (lobby and STUN) stays direct",
+#"فقط این پنج نام از Demonware روی ۴۴۳ هستند و از ایران ۴۰۳ می‌گیرند؛ بقیهٔ Demonware (لابی و STUN) مستقیم می‌ماند": "Only these five Demonware names are on 443 and get 403 from Iran; the rest of Demonware (lobby and STUN) stays direct",
 #"فقط این‌ها:": "Only these:",
 #"فقط برای این پلن‌ها (هیچ‌کدام = همه):": "Only for these plans (none = all):",
 #"فقط تعداد؛ اینکه چه اسمی پرسیده شد جایی نگه داشته نمی‌شود. روز به وقت تهران.": "Counts only; which names were asked is not kept anywhere. Days in Tehran time.",

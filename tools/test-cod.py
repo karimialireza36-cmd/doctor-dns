@@ -7,13 +7,14 @@ template, never routed: routed, MW III and Warzone stop at "Networking failed
 to start" (HUENEME - NEGEV). And `smartdns bypass` on a name that is routed
 itself says it cannot work, rather than claiming it did.
 
-The exception (since 0.10.7, October 2026): four Demonware names are plain HTTPS on 443 and,
+The exception (since 0.10.7, October 2026): five Demonware names are plain HTTPS on 443 and,
 since October 2026, answer an Iranian address with 403 - the game then stops
-at "Checking for update" (HILLCAT). Those four, and only those, are routed;
+at "Checking for update" (HILLCAT). Those five, and only those, are routed;
 the lobby (lsg.*), STUN (genesis.stun.*) and login stay direct.
 """
 import json
 import os
+import re
 import sys
 
 try:
@@ -28,6 +29,7 @@ fails = []
 COD_HTTPS = {
     "objectstore-cloud-prod-rex.egcp.demonware.net",
     "objectstore-publishers-cod.prod.demonware.net",
+    "objectstore-publishers-rex.prod.demonware.net",
     "rex-gvs.prod.demonware.net",
     "user-consent.prod.demonware.net",
 }
@@ -51,12 +53,12 @@ check("the main resolver asks for it directly",
       "server=/demonware.net/#" in read("common/bypass.conf").splitlines())
 listed = [l.strip() for l in read("domains/domains.txt").splitlines()]
 shared = {l for l in listed if l == "demonware.net" or l.endswith(".demonware.net")}
-check("the shared routed list holds the four HTTPS names and nothing else of it",
+check("the shared routed list holds the five HTTPS names and nothing else of it",
       shared == COD_HTTPS, sorted(shared ^ COD_HTTPS))
 services = json.loads(read("domains/services.json"))["services"]
 routed = {d for s in services if s["key"] != "bypass" for g in s["groups"] for d in g["domains"]
           if d == "demonware.net" or d.endswith(".demonware.net")}
-check("a template can route those four and nothing else of it",
+check("a template can route those five and nothing else of it",
       routed == COD_HTTPS, sorted(routed ^ COD_HTTPS))
 check("never the lobby, STUN or login",
       not [d for d in shared | routed if any(d.startswith(p) or ("." + p) in d for p in DIRECT)])
@@ -80,6 +82,24 @@ body = cli[cli.index("  bypass)"):cli.index("  unbypass)")]
 check("  and dnsmasq is restarted only when a bypass was added",
       '[ -n "$changed" ] || exit 0' in body and body.count("changed=1") == 1
       and body.index('[ -n "$changed" ] || exit 0') < body.index("systemctl restart dnsmasq"))
+
+print("Texture streaming over plain HTTP")
+exit_conf = read("templates/exit-nginx.conf")
+names = re.findall(r"server_name ~(\S+);", exit_conf)
+console = next((n for n in names if "playstation" in n), "")
+try:
+    forward = re.compile(console)
+except re.error:
+    forward = re.compile("$^")
+check("the exit forwards the texture CDN over HTTP rather than redirecting it",
+      bool(forward.match("cod-assets.cdn.callofduty.com")))
+check("  and still the console download CDNs",
+      bool(forward.match("gst.prod.dl.playstation.net"))
+      and bool(forward.match("assets1.xboxlive.com")))
+check("  but no other name: not callofduty.com itself, nor a look-alike",
+      not any(forward.match(h) for h in (
+          "callofduty.com", "www.callofduty.com", "cdn.callofduty.com.example.com",
+          "example.com", "cdn-callofduty.com")))
 
 print()
 print("%d FAILED: %s" % (len(fails), "; ".join(fails)) if fails else "all checks passed")

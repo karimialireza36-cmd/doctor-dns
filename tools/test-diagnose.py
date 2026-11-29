@@ -163,9 +163,13 @@ answers[("http", "helldivers2.com")] = ["ok", "HTTP 301 on 80", 40]
 check("but 80 is asked of the consoles' download hosts only - the only ones the exit carries there",
       sync.check_host("helldivers2.com")[0] == "fail")
 exit_conf = read("templates/exit-nginx.conf")
+# Compared with the exit's own line rather than a copy of it, so a name added
+# there (cdn.callofduty.com, November 2026) cannot leave this one behind.
+exit_80 = next((l.strip()[len("server_name ~"):-1] for l in exit_conf.splitlines()
+                if l.strip().startswith("server_name ~") and "playstation" in l), None)
 check("  the same names as the exit's server on 80",
-      "server_name ~^.*\\.(playstation\\.(net|com)|xboxlive\\.com|gamepass\\.com)$;" in exit_conf
-      and sync.CONSOLE_HTTP.pattern == r"^.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com)$")
+      exit_80 is not None and sync.CONSOLE_HTTP.pattern == exit_80
+      and sync.CONSOLE_HTTP.match("gst.prod.dl.playstation.net") is not None)
 answers[("tls", "filtered.example")] = ["fail", "certificate", 50]
 sync.tls_probe, sync.http_probe = real_tls, real_http
 
