@@ -9102,6 +9102,10 @@ exit 0
 #    dns = [r["dns_seen_at"] for r in ips if r["dns_seen_at"]]
 #    ok = store.one("SELECT MAX(last_at) at FROM usage_verdict WHERE user_id = ?"
 #                   " AND verdict = 'ok'", (uid,))
+#    # Last time no exit was reached, apart from the last time anything was
+#    # seen: what an operator matches against "it dropped at nine".
+#    failed = store.one("SELECT MAX(last_at) at FROM usage_verdict WHERE user_id = ?"
+#                       " AND verdict = 'exit_failed'", (uid,))
 #    days = {r["day"]: r for r in store.q(
 #        "SELECT * FROM online_daily WHERE user_id = ? AND day >= ?", (uid, since7))}
 #    used = {r["bucket"]: r["up"] + r["down"] for r in store.q(
@@ -9123,16 +9127,20 @@ exit 0
 #                     " GROUP BY service, verdict", (uid, since7)):
 #        gid, text, kind = game_of(r["service"], names, label)
 #        g = games.setdefault(gid, dict(
-#            {"key": gid, "label": text, "kind": kind, "bytes": 0, "last_at": None},
+#            {"key": gid, "label": text, "kind": kind, "bytes": 0, "last_at": None,
+#             "failed_at": None},
 #            **{v: 0 for v in VERDICTS}))
 #        g[r["verdict"]] += r["n"]
 #        g["bytes"] += r["b"] or 0
 #        g["last_at"] = max(filter(None, (g["last_at"], r["at"])), default=None)
+#        if r["verdict"] == "exit_failed":
+#            g["failed_at"] = max(filter(None, (g["failed_at"], r["at"])), default=None)
 #    return {
 #        "online": bool(user["last_seen"] and user["last_seen"] >= online_since(now_t)),
 #        "last_seen": user["last_seen"], "server": user["last_server"],
 #        "setup": {"ips": len(ips), "dns_seen_at": max(dns) if dns else None,
-#                  "game_ok_at": ok["at"] if ok else None},
+#                  "game_ok_at": ok["at"] if ok else None,
+#                  "failed_at": failed["at"] if failed else None},
 #        "days": week,
 #        "games": sorted(games.values(), key=lambda g: (-g["ok"], -g["bytes"], g["key"])),
 #    }

@@ -302,6 +302,8 @@ check("two names of one game add up to one row, the launcher's apart",
       seen["game:cod"]["ok"] == 3 and seen["game:cod"]["exit_failed"] == 1
       and seen["game:cod"]["bytes"] == 300 and seen["game:cod"]["kind"] == "game"
       and seen["platform:battlenet"]["ok"] == 4, list(seen))
+check("  a failure is kept on its game, a clean launcher has none",
+      seen["game:cod"]["failed_at"] and seen["platform:battlenet"]["failed_at"] is None, seen)
 day_games = panel.activity_day(store, panel.usage_buckets()["1d"], gcat)["games_ok"]
 check("  across customers too, counted once per customer",
       [(g["key"], g["conns"], g["users"]) for g in day_games
@@ -394,6 +396,10 @@ check("a customer's activity: online now, setup, seven days, games",
       and got["days"][1]["minutes"] == 15
       and [(g["key"], g["ok"], g["exit_failed"]) for g in got["games"]][0] == ("psn/main", 2, 1)
       and got["games"][0]["label"] == "پلی‌استیشن", got)
+check("  with the last time no exit was reached, apart from the last time seen",
+      got["setup"]["failed_at"] and got["games"][0]["failed_at"]
+      and got["setup"]["failed_at"] <= max(g["last_at"] for g in got["games"])
+      and all(g["failed_at"] is None for g in got["games"] if not g["exit_failed"]), got)
 code, got = call("/api/v1/admin/online", "boss")
 check("who is online now, with today's and yesterday's peaks",
       code == 200 and got["count"] == 1 and got["users"][0]["telegram_id"] == 111
