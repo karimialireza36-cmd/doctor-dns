@@ -201,6 +201,39 @@ check("sync_once asks whether anyone is on the main resolver",
       and "any(assignment.get(ip) not in ports for ip in want)" in read("templates/smartdns-sync"))
 os.remove(os.path.join(profiles, "3.conf"))
 
+print("a template's own resolver, once nobody is on it")
+# A per-template split on every template (a forward set for all of them, say)
+# gives the default template a resolver of its own too, with the main
+# resolver's whole list in its file - even when no address is on it.
+write(os.path.join(profiles, "default.conf"), "port=5302\n" + "".join(
+    "address=/%s/%s\n" % (d, ME) for d in SERVICE))
+write(os.path.join(profiles, "3.conf"), "port=5303\n" + "".join(
+    "address=/%s/%s\n" % (d, ME) for d in SERVICE
+    if d not in ("netflix.com", "spotify.com", "openai.com", "chatgpt.com", "github.com",
+                 "docker.com")))
+check("nobody on the default template's resolver: its names close on 443",
+      (sync.apply_sni_allow(False, idle={"default"}) or True)
+      and not {"netflix.com", "openai.com", "chatgpt.com"} & set(listed()), listed())
+check("  the names of the templates someone is on stay",
+      {"playstation.com", "ea.com", "tick.example", "shared.example"} <= set(listed()), listed())
+check("someone on it again: its names open again",
+      sync.apply_sni_allow(False, idle=set()) and "chatgpt.com" in listed(), listed())
+check("any template nobody is on is left out, not only the default",
+      (sync.apply_sni_allow(False, idle={"2"}) or True) and "tick.example" not in listed()
+      and "chatgpt.com" in listed(), listed())
+check("which are idle: a resolver no admitted address is pointed at",
+      sync.idle_profiles({"2": 5300, "3": 5301, "default": 5302},
+                         {"10.0.0.1": "3", "10.0.0.2": "2", "10.0.0.9": "default"},
+                         {"10.0.0.1", "10.0.0.2"}) == {"default"})
+check("  every one, when nobody is admitted",
+      sync.idle_profiles({"2": 5300, "default": 5301}, {}, set()) == {"2", "default"})
+check("  none, when the templates failed and there are no resolvers",
+      sync.idle_profiles({}, {}, {"10.0.0.1"}) == set())
+check("sync_once passes the idle ones on",
+      "idle=idle_profiles(ports, assignment, want)" in read("templates/smartdns-sync"))
+os.remove(os.path.join(profiles, "default.conf"))
+os.remove(os.path.join(profiles, "3.conf"))
+
 sync_text = read("templates/smartdns-sync")
 check("sync_once runs it every sync", "        apply_sni_allow(" in sync_text)
 
