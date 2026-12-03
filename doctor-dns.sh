@@ -14496,7 +14496,15 @@ exit 0
 #            + "".join(".%s 1;\n" % n for n in sorted(names)))
 #
 #
-#def apply_sni_allow(main_in_use=True):
+#def idle_profiles(ports, assignment, want):
+#    """The templates that have a resolver of their own but no admitted
+#    address pointed at it. Their files still list names - the default
+#    template's stand-in lists the main resolver's whole list - yet nobody
+#    is answered from them, so those names are not routed for anyone."""
+#    return set(ports) - {assignment.get(ip) for ip in want}
+#
+#
+#def apply_sni_allow(main_in_use=True, idle=()):
 #    """Bring the routed-names list in step with the resolvers' rules, and
 #    nginx with it: checked by nginx first, put back as it was if refused,
 #    and reloaded only when the list changed. Does nothing on a machine whose
@@ -14507,14 +14515,18 @@ exit 0
 #    operator's domains, epic's pins - count only while someone is answered by
 #    it. Once every address is on a template, what is routed is the templates'
 #    files and the shared files they read (BASE_DIR), and a name the default
-#    template still lists but nobody is given must not stay open on 443."""
+#    template still lists but nobody is given must not stay open on 443.
+#    The same holds for a template's own resolver nobody is on (`idle`): its
+#    file is left out, the default template's stand-in included."""
 #    if SNI_ALLOW_MAP not in (read_text(NGINX_CONF) or ""):
 #        return False
 #    me = (CFG or {}).get("SELF_IP") or ""
 #    if not me:
 #        return False
 #    dirs = (DNSMASQ_D, PROFILE_DIR) if main_in_use else (BASE_DIR, PROFILE_DIR)
-#    names = outermost(routed_names(dirs, me, skip=(GATE_CONF,)))
+#    skip = (GATE_CONF,) + tuple(os.path.join(PROFILE_DIR, "%s.conf" % k)
+#                                for k in sorted(idle))
+#    names = outermost(routed_names(dirs, me, skip=skip))
 #    if len(names) < SNI_ALLOW_MIN:
 #        log(ERROR, "routed names for 443: only %d found - the list in place is kept"
 #            % len(names))
@@ -17275,7 +17287,8 @@ exit 0
 #        # by the main resolver. When the profiles failed, assume so: an open
 #        # name is a lesser harm than a customer's game cut off.
 #        apply_sni_allow(not ports or
-#                        any(assignment.get(ip) not in ports for ip in want))
+#                        any(assignment.get(ip) not in ports for ip in want),
+#                        idle=idle_profiles(ports, assignment, want))
 #    except Exception as e:
 #        log_exception("routed names for 443 not written: %s" % e)
 #    try:

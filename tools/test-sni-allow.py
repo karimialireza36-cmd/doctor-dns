@@ -210,7 +210,8 @@ write(os.path.join(profiles, "default.conf"), "port=5302\n" + "".join(
 write(os.path.join(profiles, "3.conf"), "port=5303\n" + "".join(
     "address=/%s/%s\n" % (d, ME) for d in SERVICE
     if d not in ("netflix.com", "spotify.com", "openai.com", "chatgpt.com", "github.com",
-                 "docker.com")))
+                 "docker.com"))
+    + "".join("address=/game%d.example/%s\n" % (i, ME) for i in range(10)))
 check("nobody on the default template's resolver: its names close on 443",
       (sync.apply_sni_allow(False, idle={"default"}) or True)
       and not {"netflix.com", "openai.com", "chatgpt.com"} & set(listed()), listed())
