@@ -37943,6 +37943,7 @@ exit 0
 #jungle.net
 #justpaste.it
 #jwplayer.com
+#k1-api.wbagora.com
 #k8s.io
 #kaggle.com
 #kaggle.net
@@ -38090,6 +38091,7 @@ exit 0
 #popcap.com
 #postman.com
 #proandroiddev.com
+#prod-network-api.wbagora.com
 #ps5cel.np.dl.playstation.net
 #pscdn.co
 #psn.dl.playstation.net
@@ -39365,9 +39367,12 @@ exit 0
 #        {
 #          "key": "wbgames",
 #          "label": "Warner — Mortal Kombat & MultiVersus",
+#          "note": "فقط این دو نام از wbagora.com روی ۴۴۳ از رله می‌روند (API ورود و آنلاین Mortal Kombat 1)؛ میزبان‌های مسابقه (k1-realtime) مستقیم می‌مانند",
 #          "domains": [
+#            "k1-api.wbagora.com",
 #            "mortalkombat.com",
 #            "multiversus.com",
+#            "prod-network-api.wbagora.com",
 #            "wbgames.com"
 #          ]
 #        },
@@ -43759,6 +43764,7 @@ exit 0
 #"فقط از قالب‌های تیک‌خورده": "Only the ticked templates",
 #"فقط اولین خرید": "First purchase only",
 #"فقط این پنج نام از Demonware روی ۴۴۳ هستند و از ایران ۴۰۳ می‌گیرند؛ بقیهٔ Demonware (لابی و STUN) مستقیم می‌ماند": "Only these five Demonware names are on 443 and get 403 from Iran; the rest of Demonware (lobby and STUN) stays direct",
+#"فقط این دو نام از wbagora.com روی ۴۴۳ از رله می‌روند (API ورود و آنلاین Mortal Kombat 1)؛ میزبان‌های مسابقه (k1-realtime) مستقیم می‌مانند": "Only these two wbagora.com names go through the relay on 443 (Mortal Kombat 1 sign-in and online API); the match hosts (k1-realtime) stay direct",
 #"فقط این‌ها:": "Only these:",
 #"فقط برای این پلن‌ها (هیچ‌کدام = همه):": "Only for these plans (none = all):",
 #"فقط تعداد؛ اینکه چه اسمی پرسیده شد جایی نگه داشته نمی‌شود. روز به وقت تهران.": "Counts only; which names were asked is not kept anywhere. Days in Tehran time.",

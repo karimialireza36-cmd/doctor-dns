@@ -1040,9 +1040,12 @@
         {
           "key": "wbgames",
           "label": "Warner — Mortal Kombat & MultiVersus",
+          "note": "فقط این دو نام از wbagora.com روی ۴۴۳ از رله می‌روند (API ورود و آنلاین Mortal Kombat 1)؛ میزبان‌های مسابقه (k1-realtime) مستقیم می‌مانند",
           "domains": [
+            "k1-api.wbagora.com",
             "mortalkombat.com",
             "multiversus.com",
+            "prod-network-api.wbagora.com",
             "wbgames.com"
           ]
         },

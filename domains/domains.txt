@@ -393,6 +393,7 @@ jtvnw.net
 jungle.net
 justpaste.it
 jwplayer.com
+k1-api.wbagora.com
 k8s.io
 kaggle.com
 kaggle.net
@@ -540,6 +541,7 @@ polymer-project.org
 popcap.com
 postman.com
 proandroiddev.com
+prod-network-api.wbagora.com
 ps5cel.np.dl.playstation.net
 pscdn.co
 psn.dl.playstation.net
