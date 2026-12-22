@@ -14,13 +14,15 @@
             "playstationnetwork.com",
             "pscdn.co",
             "sie.com",
-            "sonyentertainmentnetwork.com"
+            "sonyentertainmentnetwork.com",
+            "vulcan.dl.playstation.net"
           ]
         },
         {
           "key": "download",
           "label": "دانلود بازی",
           "domains": [
+            "dl.playstation.net",
             "gst.prod.dl.playstation.net",
             "ps5cel.np.dl.playstation.net",
             "psn.dl.playstation.net",
@@ -64,6 +66,8 @@
             "dl.delivery.mp.microsoft.com",
             "dlassets-ssl.xboxlive.com",
             "dlassets.xboxlive.com",
+            "download.xbox.com",
+            "xvcb2.xboxlive.com",
             "xvcf1.xboxlive.com",
             "xvcf2.xboxlive.com",
             "xvcf3.xboxlive.com"

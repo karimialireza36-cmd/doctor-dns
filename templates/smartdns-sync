@@ -2670,6 +2670,66 @@ def apply_node_resolvers(raw):
     NODE_STATE["resolvers"] = {"using": " ".join(alive), "error": ""}
 
 
+# ---------------------------------------------------- console downloads
+# This exit's part of learning a console's new download hosts; the panel
+# decides (record_console there, which has the same class).
+CONSOLE_PORT = 18514
+CONSOLE_LINE = re.compile(r"console: ([a-z0-9.-]{4,253}) (\d{1,15})\s*$")
+
+
+class ConsoleLog:
+    """What this exit's nginx carried for consoles on port 80, {name: bytes}.
+
+    nginx sends one datagram per large answer (exit-nginx.conf, "console"): the
+    host and the size, never who asked. Kept in memory only."""
+
+    def __init__(self, port=CONSOLE_PORT):
+        self.lock = threading.Lock()
+        self.seen = {}
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("127.0.0.1", port))
+        self.port = self.sock.getsockname()[1]
+        threading.Thread(target=self.listen, daemon=True).start()
+
+    def listen(self):
+        while True:
+            try:
+                data = self.sock.recv(2048)
+            except OSError:
+                return
+            m = CONSOLE_LINE.search(data.decode("latin-1"))
+            if not m:
+                continue
+            with self.lock:
+                # Bounded: the name is whatever the console wrote in Host.
+                if m.group(1) in self.seen or len(self.seen) < 500:
+                    self.seen[m.group(1)] = self.seen.get(m.group(1), 0) + int(m.group(2))
+
+    def peek(self):
+        with self.lock:
+            return dict(self.seen)
+
+    def delivered(self, counts):
+        """Take off what has been handed on; what came meanwhile stays."""
+        with self.lock:
+            for name, n in counts.items():
+                left = self.seen.get(name, 0) - n
+                if left > 0:
+                    self.seen[name] = left
+                else:
+                    self.seen.pop(name, None)
+
+    def close(self):
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.sock.close()
+
+
+CONSOLE = {"log": None}
+
+
 def node_once():
     try:
         host = HEALTH.sample()
@@ -2693,7 +2753,12 @@ def node_once():
         payload["log_parts"] = log_parts(NODE_LOG_PARTS)
         payload["tunnel_logs"] = recent_logs(("smartdns-tunnel@*",), 80)
         payload["nginx_logs"] = nginx_errors()
+    carried = CONSOLE["log"].peek() if CONSOLE["log"] else {}
+    if carried:
+        payload["console"] = carried
     answer = post("/node", payload)
+    if carried:
+        CONSOLE["log"].delivered(carried)
     if finished_upgrade and answer.get("upgrade_ack"):
         upgrade_heard()
     try:
@@ -2726,6 +2791,10 @@ def node_once():
 
 def node_loop():
     fails = 0
+    try:
+        CONSOLE["log"] = ConsoleLog()
+    except OSError as e:
+        log(WARN, "console downloads not counted here: %s" % e)
     while True:
         try:
             node_once()

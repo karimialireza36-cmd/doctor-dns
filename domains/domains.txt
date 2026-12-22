@@ -196,6 +196,7 @@ dist.blizzard.com
 dl-ssl.google.com
 dl.delivery.mp.microsoft.com
 dl.google.com
+dl.playstation.net
 dlassets-ssl.xboxlive.com
 dlassets.xboxlive.com
 dns.google.com
@@ -210,6 +211,7 @@ doubleclickbygoogle.com
 download.01.org
 download.epicgames.com
 download.virtualbox.org
+download.xbox.com
 download2.epicgames.com
 download3.epicgames.com
 download4.epicgames.com
@@ -735,6 +737,7 @@ vscode.dev
 vuejs.org
 vuetifyjs.com
 vuforia.com
+vulcan.dl.playstation.net
 warframe.com
 wargaming.net
 warthunder.com
@@ -759,6 +762,7 @@ xboxlive.com
 xboxservices.com
 xdefiant.com
 xilinx.com
+xvcb2.xboxlive.com
 xvcf1.xboxlive.com
 xvcf2.xboxlive.com
 xvcf3.xboxlive.com

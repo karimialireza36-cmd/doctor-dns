@@ -3347,6 +3347,17 @@ exit 0
 #    # doh end
 #    # single end
 #
+#    # What the consoles download through here, by name, for the panel: this is
+#    # the only place that sees which host a download on port 80 is from (the
+#    # relay carries 80 as a plain stream). A name and a size - nothing of who
+#    # asked - sent to the panel or node program on this machine and written to
+#    # no file. Small answers are left out, they are no download.
+#    map $body_bytes_sent $console_bulk {
+#        default     0;
+#        "~^\d{6,}$" 1;
+#    }
+#    log_format console '$host $body_bytes_sent';
+#
 #    # Console download CDNs are served over plain HTTP. Both Sony and Microsoft
 #    # put theirs on Akamai's HTTP-only network:
 #    #
@@ -3377,6 +3388,7 @@ exit 0
 #        listen 80;
 #        listen [::]:80;
 #        server_name ~^.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com)$;
+#        access_log syslog:server=127.0.0.1:18514,nohostname,tag=console console if=$console_bulk;
 #        # The relays this exit serves, one allow line each: written by the
 #        # installer and rewritten by the admin panel when a relay is added
 #        # or taken off - so a second relay no longer means re-running the
@@ -4894,6 +4906,7 @@ exit 0
 #import secrets
 #import signal
 #import shutil
+#import socket
 #import sqlite3
 #import ssl
 #import subprocess
@@ -5270,6 +5283,23 @@ exit 0
 #    service TEXT NOT NULL,
 #    bytes   INTEGER NOT NULL DEFAULT 0,
 #    PRIMARY KEY (user_id, day, service)
+#);
+#
+#-- Console downloads (lab branch, karimialireza36-cmd/doctor-dns): what the
+#-- exits carried on port 80 by host and day - nothing of who asked - and the
+#-- hosts that turned out to be download servers the catalogue does not name.
+#CREATE TABLE IF NOT EXISTS console_bytes (
+#    name  TEXT NOT NULL,
+#    day   TEXT NOT NULL,
+#    bytes INTEGER NOT NULL DEFAULT 0,
+#    PRIMARY KEY (name, day)
+#);
+#CREATE TABLE IF NOT EXISTS console_hosts (
+#    name    TEXT PRIMARY KEY,
+#    service TEXT NOT NULL,
+#    at      TEXT NOT NULL,
+#    -- on: one of that service's download hosts; never: the operator said no.
+#    state   TEXT NOT NULL DEFAULT 'on'
 #);
 #
 #-- Online stats (lab branch, karimialireza36-cmd/doctor-dns), for the
@@ -6512,6 +6542,7 @@ exit 0
 #        The custom service is excluded: those domains reach the relay by a
 #        different route, and apply_custom_domains writes them per profile.
 #        """
+#        catalogue = with_learned(self, catalogue)
 #        routed = self.template_groups(template_id)
 #        off = self.template_domains_off(template_id)
 #        is_default = bool(self.one(
@@ -6546,6 +6577,7 @@ exit 0
 #        # "Everything" stops at the opt-in groups. Those exist so an operator
 #        # can see them and decide; routing one by default would be deciding
 #        # for them, in the one direction that breaks something.
+#        catalogue = with_learned(self, catalogue)
 #        row = self.one("SELECT is_default FROM templates WHERE id = ?", (template_id,))
 #        if row and row["is_default"]:
 #            return sorted({d for svc in catalogue for grp in svc["groups"]
@@ -8557,6 +8589,179 @@ exit 0
 #                      " VALUES (?, ?, ?, ?) ON CONFLICT(user_id, day, service)"
 #                      " DO UPDATE SET bytes = bytes + excluded.bytes",
 #                      (owner["user_id"], day, key, n))
+#
+#
+## ---------------------------------------------------- console downloads
+## A template that does not route downloads sends each download host straight to
+## the customer's own line, by name - so a host the catalogue does not know went
+## through the relay under its parent (xboxlive.com) and out of the customer's
+## volume. Sony's all end in dl.playstation.net and one line covers them;
+## Microsoft's share no suffix. So the exits count what they carry on port 80
+## by host, and one that carries a download's worth in a day becomes one of its
+## console's download hosts: direct where downloads are not ticked, routed as
+## before where they are.
+#CONSOLE_PORT = 18514
+#CONSOLE_LINE = re.compile(r"console: ([a-z0-9.-]{4,253}) (\d{1,15})\s*$")
+#
+#
+#class ConsoleLog:
+#    """What this exit's nginx carried for consoles on port 80, {name: bytes}.
+#
+#    nginx sends one datagram per large answer (exit-nginx.conf, "console"): the
+#    host and the size, never who asked. Kept in memory only."""
+#
+#    def __init__(self, port=CONSOLE_PORT):
+#        self.lock = threading.Lock()
+#        self.seen = {}
+#        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+#        self.sock.bind(("127.0.0.1", port))
+#        self.port = self.sock.getsockname()[1]
+#        threading.Thread(target=self.listen, daemon=True).start()
+#
+#    def listen(self):
+#        while True:
+#            try:
+#                data = self.sock.recv(2048)
+#            except OSError:
+#                return
+#            m = CONSOLE_LINE.search(data.decode("latin-1"))
+#            if not m:
+#                continue
+#            with self.lock:
+#                # Bounded: the name is whatever the console wrote in Host.
+#                if m.group(1) in self.seen or len(self.seen) < 500:
+#                    self.seen[m.group(1)] = self.seen.get(m.group(1), 0) + int(m.group(2))
+#
+#    def peek(self):
+#        with self.lock:
+#            return dict(self.seen)
+#
+#    def delivered(self, counts):
+#        """Take off what has been handed on; what came meanwhile stays."""
+#        with self.lock:
+#            for name, n in counts.items():
+#                left = self.seen.get(name, 0) - n
+#                if left > 0:
+#                    self.seen[name] = left
+#                else:
+#                    self.seen.pop(name, None)
+#
+#    def close(self):
+#        try:
+#            self.sock.shutdown(socket.SHUT_RDWR)
+#        except OSError:
+#            pass
+#        self.sock.close()
+#
+#
+## Only these - a subset of what the exit forwards on 80. Call of Duty's CDN is
+## not here on purpose: sent direct, its textures do not arrive.
+#CONSOLE_FAMILIES = {"playstation.net": "playstation", "playstation.com": "playstation",
+#                    "xboxlive.com": "xbox", "gamepass.com": "xbox"}
+## In a day, all customers together. A game is tens of times this; the pictures
+## and lists the consoles also fetch on 80 are far under it.
+#LEARN_BYTES = 500 * MB
+#LEARN_PER_DAY = 5
+#CONSOLE_NAME = re.compile(r"(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
+#
+#
+#def console_family(name):
+#    for parent, svc in CONSOLE_FAMILIES.items():
+#        if name.endswith("." + parent):
+#            return svc
+#    return None
+#
+#
+#def with_learned(store, catalogue):
+#    """The catalogue with the learned hosts in their consoles' download
+#    groups. A copy where it differs: the catalogue itself is never written."""
+#    if store.setting("learn_downloads") == "0":
+#        return catalogue
+#    more = {}
+#    for r in store.q("SELECT name, service FROM console_hosts WHERE state = 'on'"):
+#        more.setdefault(r["service"], []).append(r["name"])
+#    if not more:
+#        return catalogue
+#    return [svc if svc["key"] not in more else dict(svc, groups=[
+#        g if g["key"] != "download" else dict(g, domains=sorted(
+#            set(g["domains"]) | set(more[svc["key"]])))
+#        for g in svc["groups"]]) for svc in catalogue]
+#
+#
+#def learnable(store, name, catalogue):
+#    """Whether a rule for this very name is missing: it is under a console's
+#    general name, not under a download, a bypass, a name routed on purpose
+#    (longer than the general one), or a domain the operator added."""
+#    own = {r["domain"] for r in store.q("SELECT domain FROM custom_domains")}
+#    groups = {d: g["key"] for svc in catalogue for g in svc["groups"] for d in g["domains"]}
+#    parts = name.split(".")
+#    for i in range(len(parts) - 1):
+#        parent = ".".join(parts[i:])
+#        if parent in own:
+#            return False
+#        if parent in groups:
+#            return parent in CONSOLE_FAMILIES and i > 0 and groups[parent] == "online"
+#    return False
+#
+#
+#def record_console(store, counts, catalogue):
+#    """What an exit carried for consoles since its last report, {name: bytes};
+#    and the hosts that are downloads by now, learned."""
+#    if not isinstance(counts, dict) or store.setting("learn_downloads") == "0":
+#        return
+#    day = usage_buckets()["1d"]
+#    for name, n in list(counts.items())[:500]:
+#        if not isinstance(name, str) or type(n) is not int or n <= 0 \
+#                or not CONSOLE_NAME.fullmatch(name) or not console_family(name):
+#            continue
+#        store.run("INSERT INTO console_bytes (name, day, bytes) VALUES (?, ?, ?)"
+#                  " ON CONFLICT(name, day) DO UPDATE SET bytes = bytes + excluded.bytes",
+#                  (name, day, n))
+#    store.run("DELETE FROM console_bytes WHERE day < date(?, '-30 days')", (day,))
+#    for r in store.q("SELECT name, bytes FROM console_bytes WHERE day = ? AND bytes >= ?"
+#                     " AND name NOT IN (SELECT name FROM console_hosts)"
+#                     " ORDER BY bytes DESC", (day, LEARN_BYTES)):
+#        if not learnable(store, r["name"], catalogue):
+#            continue
+#        since = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds")
+#        today = store.one("SELECT COUNT(*) AS n FROM console_hosts WHERE at >= ?",
+#                          (since,))["n"]
+#        if today >= LEARN_PER_DAY:
+#            log(WARN, "console download host %s not learned: %d today already"
+#                % (r["name"], today))
+#            break
+#        store.run("INSERT INTO console_hosts (name, service, at) VALUES (?, ?, ?)",
+#                  (r["name"], console_family(r["name"]), now()))
+#        text = "%s carried %d MB today: now one of the console's download hosts" % (
+#            r["name"], r["bytes"] // MB)
+#        log(INFO, text)
+#        emit_admin(store, "download.learned", {"text": text, "name": r["name"]})
+#
+#
+#def console_hosts_cmd(store, args):
+#    """`smartdns-panel --downloads [never|on NAME]`: what was learned and what
+#    the exits carried, by host; and the way to take one back."""
+#    if len(args) == 2 and args[0] in ("never", "on"):
+#        name = args[1].strip().lower().rstrip(".")
+#        svc = console_family(name)
+#        if not svc or not CONSOLE_NAME.fullmatch(name):
+#            return "not a console's name: %s" % name
+#        store.run("INSERT INTO console_hosts (name, service, at, state) VALUES (?, ?, ?, ?)"
+#                  " ON CONFLICT(name) DO UPDATE SET state = excluded.state",
+#                  (name, svc, now(), args[0]))
+#        return "%s: %s - the relays have it within a minute" % (name, args[0])
+#    if args:
+#        return "usage: smartdns-panel --downloads [never|on NAME]"
+#    lines = ["learning is %s" % ("off" if store.setting("learn_downloads") == "0" else "on"),
+#             "", "learned:"]
+#    lines += ["  %-6s %-45s %s" % (r["state"], r["name"], r["at"][:16]) for r in store.q(
+#        "SELECT * FROM console_hosts ORDER BY at")] or ["  none yet"]
+#    lines += ["", "carried by the exits on port 80, last 7 days:"]
+#    lines += ["  %8d MB  %s" % (r["n"] // MB, r["name"]) for r in store.q(
+#        "SELECT name, SUM(bytes) AS n FROM console_bytes WHERE day >= date(?, '-6 days')"
+#        " GROUP BY name ORDER BY n DESC LIMIT 40",
+#        (usage_buckets()["1d"],))] or ["  nothing yet"]
+#    return "\n".join(lines)
 #
 #
 #def record_dns(store, relay, seen):
@@ -11603,6 +11808,10 @@ exit 0
 #            if self.store.setting("node_resolvers:" + who) != text:
 #                self.store.set_setting("node_resolvers:" + who, text)
 #        note_bench(self.store, who, body.get("resolver_bench"))
+#        try:
+#            record_console(self.store, body.get("console"), CATALOGUE)
+#        except Exception as e:
+#            log_exception("console downloads not recorded: %r" % e)
 #        if isinstance(body.get("version"), str) and \
 #                self.store.setting("version:" + who) != body["version"][:20]:
 #            self.store.set_setting("version:" + who, body["version"][:20])
@@ -13223,7 +13432,19 @@ exit 0
 #    """
 #    health = Health()
 #    tick = 0
+#    try:
+#        console = ConsoleLog()
+#    except OSError as e:
+#        console = None
+#        log(WARN, "console downloads not counted here: %s" % e)
 #    while True:
+#        try:
+#            carried = console.peek() if console else {}
+#            if carried:
+#                record_console(store, carried, CATALOGUE)
+#                console.delivered(carried)
+#        except Exception as e:
+#            log(WARN, "console downloads not recorded: %r" % e)
 #        try:
 #            store.record_metrics("exit", health.sample())
 #            store.prune_metrics()
@@ -13490,6 +13711,9 @@ exit 0
 #    global CATALOGUE
 #    if sys.argv[1:] == ["--make-key"]:
 #        sys.exit(make_key())
+#    if sys.argv[1:2] == ["--downloads"]:
+#        print(console_hosts_cmd(Store(DB), sys.argv[2:]))
+#        return
 #    cfg = load_config()
 #    os.makedirs(os.path.dirname(DB), exist_ok=True)
 #    store = Store(DB)
@@ -16235,6 +16459,66 @@ exit 0
 #    NODE_STATE["resolvers"] = {"using": " ".join(alive), "error": ""}
 #
 #
+## ---------------------------------------------------- console downloads
+## This exit's part of learning a console's new download hosts; the panel
+## decides (record_console there, which has the same class).
+#CONSOLE_PORT = 18514
+#CONSOLE_LINE = re.compile(r"console: ([a-z0-9.-]{4,253}) (\d{1,15})\s*$")
+#
+#
+#class ConsoleLog:
+#    """What this exit's nginx carried for consoles on port 80, {name: bytes}.
+#
+#    nginx sends one datagram per large answer (exit-nginx.conf, "console"): the
+#    host and the size, never who asked. Kept in memory only."""
+#
+#    def __init__(self, port=CONSOLE_PORT):
+#        self.lock = threading.Lock()
+#        self.seen = {}
+#        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+#        self.sock.bind(("127.0.0.1", port))
+#        self.port = self.sock.getsockname()[1]
+#        threading.Thread(target=self.listen, daemon=True).start()
+#
+#    def listen(self):
+#        while True:
+#            try:
+#                data = self.sock.recv(2048)
+#            except OSError:
+#                return
+#            m = CONSOLE_LINE.search(data.decode("latin-1"))
+#            if not m:
+#                continue
+#            with self.lock:
+#                # Bounded: the name is whatever the console wrote in Host.
+#                if m.group(1) in self.seen or len(self.seen) < 500:
+#                    self.seen[m.group(1)] = self.seen.get(m.group(1), 0) + int(m.group(2))
+#
+#    def peek(self):
+#        with self.lock:
+#            return dict(self.seen)
+#
+#    def delivered(self, counts):
+#        """Take off what has been handed on; what came meanwhile stays."""
+#        with self.lock:
+#            for name, n in counts.items():
+#                left = self.seen.get(name, 0) - n
+#                if left > 0:
+#                    self.seen[name] = left
+#                else:
+#                    self.seen.pop(name, None)
+#
+#    def close(self):
+#        try:
+#            self.sock.shutdown(socket.SHUT_RDWR)
+#        except OSError:
+#            pass
+#        self.sock.close()
+#
+#
+#CONSOLE = {"log": None}
+#
+#
 #def node_once():
 #    try:
 #        host = HEALTH.sample()
@@ -16258,7 +16542,12 @@ exit 0
 #        payload["log_parts"] = log_parts(NODE_LOG_PARTS)
 #        payload["tunnel_logs"] = recent_logs(("smartdns-tunnel@*",), 80)
 #        payload["nginx_logs"] = nginx_errors()
+#    carried = CONSOLE["log"].peek() if CONSOLE["log"] else {}
+#    if carried:
+#        payload["console"] = carried
 #    answer = post("/node", payload)
+#    if carried:
+#        CONSOLE["log"].delivered(carried)
 #    if finished_upgrade and answer.get("upgrade_ack"):
 #        upgrade_heard()
 #    try:
@@ -16291,6 +16580,10 @@ exit 0
 #
 #def node_loop():
 #    fails = 0
+#    try:
+#        CONSOLE["log"] = ConsoleLog()
+#    except OSError as e:
+#        log(WARN, "console downloads not counted here: %s" % e)
 #    while True:
 #        try:
 #            node_once()
@@ -37746,6 +38039,7 @@ exit 0
 #dl-ssl.google.com
 #dl.delivery.mp.microsoft.com
 #dl.google.com
+#dl.playstation.net
 #dlassets-ssl.xboxlive.com
 #dlassets.xboxlive.com
 #dns.google.com
@@ -37760,6 +38054,7 @@ exit 0
 #download.01.org
 #download.epicgames.com
 #download.virtualbox.org
+#download.xbox.com
 #download2.epicgames.com
 #download3.epicgames.com
 #download4.epicgames.com
@@ -38285,6 +38580,7 @@ exit 0
 #vuejs.org
 #vuetifyjs.com
 #vuforia.com
+#vulcan.dl.playstation.net
 #warframe.com
 #wargaming.net
 #warthunder.com
@@ -38309,6 +38605,7 @@ exit 0
 #xboxservices.com
 #xdefiant.com
 #xilinx.com
+#xvcb2.xboxlive.com
 #xvcf1.xboxlive.com
 #xvcf2.xboxlive.com
 #xvcf3.xboxlive.com
@@ -38341,13 +38638,15 @@ exit 0
 #            "playstationnetwork.com",
 #            "pscdn.co",
 #            "sie.com",
-#            "sonyentertainmentnetwork.com"
+#            "sonyentertainmentnetwork.com",
+#            "vulcan.dl.playstation.net"
 #          ]
 #        },
 #        {
 #          "key": "download",
 #          "label": "دانلود بازی",
 #          "domains": [
+#            "dl.playstation.net",
 #            "gst.prod.dl.playstation.net",
 #            "ps5cel.np.dl.playstation.net",
 #            "psn.dl.playstation.net",
@@ -38391,6 +38690,8 @@ exit 0
 #            "dl.delivery.mp.microsoft.com",
 #            "dlassets-ssl.xboxlive.com",
 #            "dlassets.xboxlive.com",
+#            "download.xbox.com",
+#            "xvcb2.xboxlive.com",
 #            "xvcf1.xboxlive.com",
 #            "xvcf2.xboxlive.com",
 #            "xvcf3.xboxlive.com"
