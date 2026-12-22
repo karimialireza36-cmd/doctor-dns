@@ -38222,6 +38222,7 @@ exit 0
 #ea.com
 #ea.com.cn
 #eaaccess.com
+#eaaccounts.akamaized.net
 #eaassets-a.akamaihd.net
 #eac-cdn.com
 #eacdn.com
@@ -38962,6 +38963,7 @@ exit 0
 #            "ea.com",
 #            "ea.com.cn",
 #            "eaaccess.com",
+#            "eaaccounts.akamaized.net",
 #            "eaassets-a.akamaihd.net",
 #            "eacdn.com",
 #            "eafc.com",

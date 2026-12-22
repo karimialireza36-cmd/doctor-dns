@@ -220,6 +220,7 @@ dyn.riotcdn.net
 ea.com
 ea.com.cn
 eaaccess.com
+eaaccounts.akamaized.net
 eaassets-a.akamaihd.net
 eac-cdn.com
 eacdn.com
