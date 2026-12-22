@@ -217,10 +217,120 @@ node = src[src.index("def node_once"):src.index("def node_loop")]
 check("a node sends it, and forgets it only once the panel answered",
       '"console"' in node and node.index('post("/node"') < node.index(".delivered("))
 
+print("downloads over https (443)")
+store.run("DELETE FROM console_hosts")
+panel.TLS_SEEN.clear()
+uid = store.run("INSERT INTO users (phone, first_name, created_at, status, quota_bytes,"
+                " quota_mode, template_id) VALUES ('0912', 't', ?, 'active', 0, 'oneoff', ?)",
+                (panel.now(), game)).lastrowid
+uid2 = store.run("INSERT INTO users (phone, first_name, created_at, status, quota_bytes,"
+                 " quota_mode, template_id) VALUES ('0913', 't', ?, 'active', 0, 'oneoff', ?)",
+                 (panel.now(), game)).lastrowid
+for u, ip in ((uid, "203.0.113.5"), (uid2, "203.0.113.6")):
+    store.run("INSERT INTO ips (user_id, ip, added_at) VALUES (?, ?, ?)", (u, ip, panel.now()))
+S = "dlnew-ssl.xboxlive.com"
+
+
+def state(name):
+    r = store.one("SELECT state FROM console_hosts WHERE name = ?", (name,))
+    return r["state"] if r else None
+
+
+half = panel.LEARN_BYTES // 2 + 1
+panel.record_services(store, {"203.0.113.5": {S: half}, "203.0.113.6": {S: half}}, CATALOGUE)
+check("many customers a little each is no download", state(S) is None, state(S))
+panel.record_services(store, {"203.0.113.5": {S: half}}, CATALOGUE)
+check("one customer a download's worth: to be checked first", state(S) == "check", state(S))
+check("  still on the relay until then", longest(rules(game), S) == "relay")
+check("  the relays are asked about it", panel.direct_checks(store) == [S], panel.direct_checks(store))
+panel.record_services(store, {"203.0.113.5": {
+    n: BIG for n in ("xsts.auth.xboxlive.com", "login-eu.xboxlive.com", "licensing.xboxlive.com",
+                     "store-images.api.xbox.com", "accounts.playstation.com", "ea.com", ":80",
+                     "gateway.ea.com", "gs9.dl.playstation.net")}}, CATALOGUE)
+check("a sign-in, licence or store name is never a candidate, however much it carried",
+      [r["name"] for r in store.q("SELECT name FROM console_hosts")] == [S],
+      [r["name"] for r in store.q("SELECT name FROM console_hosts")])
+panel.note_direct(store, {S: False, "xsts.auth.xboxlive.com": True, "nobody.xboxlive.com": True, 7: 1})
+check("closed from Iran: stays on the relay, so the download still works",
+      state(S) == "blocked" and longest(rules(game), S) == "relay")
+check("  an answer nobody asked for is not taken", state("xsts.auth.xboxlive.com") is None
+      and state("nobody.xboxlive.com") is None)
+check("  not asked again at once", panel.direct_checks(store) == [])
+store.run("UPDATE console_hosts SET at = '2020-01-01T00:00:00+00:00' WHERE name = ?", (S,))
+check("  but asked again a day later", panel.direct_checks(store) == [S])
+panel.note_direct(store, {S: True})
+check("open from Iran: direct in the game plan, routed in the full one",
+      longest(rules(game), S) == "direct" and longest(rules(full), S) == "relay")
+panel.console_hosts_cmd(store, ["never", S])
+panel.note_direct(store, {S: True})
+check("«never» is not undone by a check", state(S) == "never")
+src_p = read("templates/smartdns-panel")
+check("the sync carries the question and the answer",
+      '"direct_check": direct_checks(self.store)' in src_p and 'body.get("direct_checked")' in src_p)
+check("  on the relay as well", 'answer.get("direct_check")' in src
+      and 'payload["direct_checked"]' in src)
+
+print("the relay's check")
+direct, via, asked = {}, {}, []
+
+
+def fake(host, address=None, timeout=6.0):
+    asked.append(address)
+    return (via if address == "127.0.0.1" else direct)[address]
+
+
+real_tls, real_ask = sync.tls_probe, sync.ask_a
+sync.tls_probe, sync.ask_a = fake, lambda name: ["9.9.9.1", "9.9.9.2", "9.9.9.3"]
+ok, no = ["ok", "HTTP 403", 5], ["fail", "timeout", 5]
+via["127.0.0.1"] = ok
+for want, answers, label in (
+        (True, (ok, ok, ok), "same answer both ways: open"),
+        (True, (ok, no, ok), "one dead edge of three does not matter"),
+        (False, (no, no, ok), "most edges dead: closed"),
+        (False, (["ok", "HTTP 451", 5],) * 3, "another answer than through the exit: closed to Iran"),
+        (False, (["fail", "name", 5],) * 3, "a certificate for other names: no https there")):
+    direct.update(zip(("9.9.9.1", "9.9.9.2", "9.9.9.3"), answers))
+    check(label, sync.open_direct(S) is want)
+via["127.0.0.1"] = no
+direct.update({a: ok for a in direct})
+check("nothing to compare with: no answer either way", sync.open_direct(S) is None)
+sync.ask_a = lambda name: []
+check("no address: no answer either way", sync.open_direct(S) is None)
+sync.tls_probe, sync.ask_a = real_tls, real_ask
+sync.open_direct = lambda n: {"a.xboxlive.com": True, "b.xboxlive.com": None}.get(n)
+sync.start_direct(["a.xboxlive.com", "b.xboxlive.com", "bad name", 5])
+for _ in range(50):
+    if not sync.DIRECT["busy"]:
+        break
+    time.sleep(0.05)
+check("only what it is sure of is reported", sync.DIRECT["done"] == {"a.xboxlive.com": True},
+      sync.DIRECT["done"])
+
+print("asking the real resolvers, not this relay's own")
+u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+u.bind(("127.0.0.1", 0))
+
+
+def answer_two():
+    q, who = u.recvfrom(4096)
+    end = q.index(b"\0", 12) + 5
+    rr = b"\xc0\x0c\x00\x05\x00\x01\x00\x00\x00\x3c\x00\x04\x01x\xc0\x0c"
+    a = b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04"
+    u.sendto(q[:2] + b"\x81\x80\x00\x01\x00\x03\x00\x00\x00\x00" + q[12:end] + rr
+             + a + bytes([9, 9, 9, 9]) + a + bytes([10, 10, 34, 35]), who)
+
+
+threading.Thread(target=answer_two, daemon=True).start()
+sync.current_upstream = lambda: ["127.0.0.1#%d" % u.getsockname()[1]]
+got = sync.ask_a("x.xboxlive.com")
+check("the addresses, less a filtering page's", got == ["9.9.9.9"], got)
+u.close()
+
 print("dnsmasq")
 if not shutil.which("dnsmasq"):
     print("  skip  dnsmasq is not installed")
 else:
+    panel.console_hosts_cmd(store, ["on", NEW])
     up = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     up.bind(("127.0.0.1", 0))
 

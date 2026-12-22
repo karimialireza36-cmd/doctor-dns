@@ -1548,6 +1548,87 @@ def probe_all(hosts, address=None, workers=24):
     return out
 
 
+def ask_a(name):
+    """The addresses `name` really has: asked of the public resolvers this
+    relay uses, since its own would answer with itself."""
+    query = (b"\1\0\0\1\0\0\0\0\0\0"
+             + b"".join(bytes([len(p)]) + p.encode() for p in name.split("."))
+             + b"\0\0\1\0\1")
+
+    def skip(data, at):
+        while data[at]:
+            if data[at] >= 192:
+                return at + 2
+            at += data[at] + 1
+        return at + 1
+    for server in current_upstream():
+        host, _, port = server.partition("#")
+        qid = os.urandom(2)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.settimeout(3)
+            try:
+                s.sendto(qid + query, (host, int(port or 53)))
+                data = s.recvfrom(4096)[0]
+                if data[:2] != qid or data[3] & 0x0F:
+                    continue
+                at, out = skip(data, 12) + 4, []
+                for _ in range(int.from_bytes(data[6:8], "big")):
+                    at = skip(data, at)
+                    kind = int.from_bytes(data[at:at + 2], "big")
+                    size = int.from_bytes(data[at + 8:at + 10], "big")
+                    if kind == 1 and size == 4:
+                        out.append(socket.inet_ntoa(data[at + 10:at + 14]))
+                    at += 10 + size
+            except (OSError, IndexError, ValueError):
+                continue
+        # Not a filtering page's private address, nor this relay itself.
+        out = [ip for ip in out if ipaddress.ip_address(ip).is_global
+               and ip != (CFG or {}).get("SELF_IP")]
+        if out:
+            return out
+    return []
+
+
+def open_direct(name):
+    """Whether a customer in Iran gets from this name without us what they get
+    through the exit: its own certificate and the same answer, from most of
+    its addresses. None when it cannot be said. A datacenter's line is not a
+    home's, so True is not a promise; False is reason enough to keep routing."""
+    where = ask_a(name)[:4]
+    through = tls_probe(name, "127.0.0.1")
+    if not where or through[0] != "ok":
+        return None
+    same = sum(tls_probe(name, ip)[:2] == through[:2] for ip in where)
+    return same * 2 > len(where)
+
+
+DIRECT = {"busy": False, "done": {}}
+
+
+def start_direct(names):
+    """Try the hosts the panel asks about, in a thread of its own."""
+    names = [n for n in names or [] if isinstance(n, str)
+             and re.fullmatch(r"[a-z0-9.-]{4,253}", n) and n not in DIRECT["done"]][:20]
+    if not names or DIRECT["busy"]:
+        return False
+    DIRECT["busy"] = True
+
+    def run():
+        try:
+            for n in names:
+                ok = open_direct(n)
+                log(INFO, "%s from here without the exit: %s" % (
+                    n, {True: "open", False: "closed", None: "not known"}[ok]))
+                if ok is not None:
+                    DIRECT["done"][n] = ok
+        except Exception as e:
+            log(WARN, "download hosts not tried: %s" % e)
+        finally:
+            DIRECT["busy"] = False
+    threading.Thread(target=run, daemon=True).start()
+    return True
+
+
 # The admin panel's service check, from here: each host through this relay's
 # own 443 - the customer's way, the tunnel or the direct line to the exit
 # included - once per request, in a thread of its own.
@@ -3612,6 +3693,9 @@ def sync_once():
     finished = WATCH_DONE["result"]
     if finished:
         payload["watch_result"] = finished
+    tried = dict(DIRECT["done"])
+    if tried:
+        payload["direct_checked"] = tried
     checked = PROBE_DONE["result"]
     if checked:
         payload["probe_result"] = checked
@@ -3690,6 +3774,12 @@ def sync_once():
         WATCH_DONE["result"] = None
     if checked and PROBE_DONE["result"] is checked:
         PROBE_DONE["result"] = None
+    for n in tried:
+        DIRECT["done"].pop(n, None)
+    try:
+        start_direct(answer.get("direct_check"))
+    except Exception as e:
+        log(WARN, "download hosts not tried: %s" % e)
     try:
         start_watch(answer.get("watch"))
     except Exception as e:

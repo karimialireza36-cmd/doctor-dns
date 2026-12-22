@@ -5298,7 +5298,9 @@ exit 0
 #    name    TEXT PRIMARY KEY,
 #    service TEXT NOT NULL,
 #    at      TEXT NOT NULL,
-#    -- on: one of that service's download hosts; never: the operator said no.
+#    -- on: one of that service's download hosts; never: the operator said no;
+#    -- check: seen on 443, a relay is asked whether it opens from Iran without
+#    -- us; blocked: it does not (asked again a day later).
 #    state   TEXT NOT NULL DEFAULT 'on'
 #);
 #
@@ -8584,6 +8586,7 @@ exit 0
 #            if n > 0:
 #                key = service_of(str(name), index)
 #                per[key] = per.get(key, 0) + n
+#                note_tls(store, owner["user_id"], str(name), n, day, catalogue)
 #        for key, n in per.items():
 #            store.run("INSERT INTO usage_service (user_id, day, service, bytes)"
 #                      " VALUES (?, ?, ?, ?) ON CONFLICT(user_id, day, service)"
@@ -8654,10 +8657,18 @@ exit 0
 #        self.sock.close()
 #
 #
-## Only these - a subset of what the exit forwards on 80. Call of Duty's CDN is
+## The general names a download host may turn up under. Call of Duty's CDN is
 ## not here on purpose: sent direct, its textures do not arrive.
 #CONSOLE_FAMILIES = {"playstation.net": "playstation", "playstation.com": "playstation",
-#                    "xboxlive.com": "xbox", "gamepass.com": "xbox"}
+#                    "xboxlive.com": "xbox", "gamepass.com": "xbox",
+#                    # On 443 only; the exit does not forward these on 80.
+#                    "xbox.com": "xbox", "xboxservices.com": "xbox",
+#                    "mp.microsoft.com": "xbox"}
+## A name with one of these in it signs people in, sells or licenses. Direct,
+## it fails on some operators' lines, so no amount of traffic makes it a download.
+#NOT_DOWNLOAD = {"auth", "xsts", "sts", "login", "signin", "account", "accounts", "oauth",
+#                "licensing", "license", "store", "api", "commerce", "purchase", "payment",
+#                "profile", "session", "presence", "social", "privacy", "title", "user", "device"}
 ## In a day, all customers together. A game is tens of times this; the pictures
 ## and lists the consoles also fetch on 80 are far under it.
 #LEARN_BYTES = 500 * MB
@@ -8692,6 +8703,8 @@ exit 0
 #    """Whether a rule for this very name is missing: it is under a console's
 #    general name, not under a download, a bypass, a name routed on purpose
 #    (longer than the general one), or a domain the operator added."""
+#    if NOT_DOWNLOAD & set(re.split(r"[.-]", name)):
+#        return False
 #    own = {r["domain"] for r in store.q("SELECT domain FROM custom_domains")}
 #    groups = {d: g["key"] for svc in catalogue for g in svc["groups"] for d in g["domains"]}
 #    parts = name.split(".")
@@ -8719,23 +8732,75 @@ exit 0
 #                  (name, day, n))
 #    store.run("DELETE FROM console_bytes WHERE day < date(?, '-30 days')", (day,))
 #    for r in store.q("SELECT name, bytes FROM console_bytes WHERE day = ? AND bytes >= ?"
-#                     " AND name NOT IN (SELECT name FROM console_hosts)"
+#                     " AND name NOT IN (SELECT name FROM console_hosts"
+#                     "  WHERE state IN ('on', 'never'))"
 #                     " ORDER BY bytes DESC", (day, LEARN_BYTES)):
-#        if not learnable(store, r["name"], catalogue):
-#            continue
-#        since = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds")
-#        today = store.one("SELECT COUNT(*) AS n FROM console_hosts WHERE at >= ?",
-#                          (since,))["n"]
-#        if today >= LEARN_PER_DAY:
-#            log(WARN, "console download host %s not learned: %d today already"
-#                % (r["name"], today))
-#            break
-#        store.run("INSERT INTO console_hosts (name, service, at) VALUES (?, ?, ?)",
-#                  (r["name"], console_family(r["name"]), now()))
-#        text = "%s carried %d MB today: now one of the console's download hosts" % (
-#            r["name"], r["bytes"] // MB)
-#        log(INFO, text)
-#        emit_admin(store, "download.learned", {"text": text, "name": r["name"]})
+#        if learnable(store, r["name"], catalogue):
+#            learn(store, r["name"], "on", "carried %d MB on port 80 today" % (r["bytes"] // MB))
+#
+#
+#def learn(store, name, state, why):
+#    """Keep a host as `state`, unless too many were in one day already."""
+#    since = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds")
+#    known = store.one("SELECT state FROM console_hosts WHERE name = ?", (name,))
+#    today = store.one("SELECT COUNT(*) AS n FROM console_hosts WHERE at >= ?", (since,))["n"]
+#    if not known and today >= LEARN_PER_DAY:
+#        log(WARN, "console download host %s not learned: %d today already" % (name, today))
+#        return
+#    store.run("INSERT INTO console_hosts (name, service, at, state) VALUES (?, ?, ?, ?)"
+#              " ON CONFLICT(name) DO UPDATE SET state = excluded.state, at = excluded.at",
+#              (name, console_family(name), now(), state))
+#    text = "%s %s: %s" % (name, why, {
+#        "on": "now one of the console's download hosts",
+#        "check": "the relays are asked whether it opens without us",
+#        "blocked": "stays on the relay"}[state])
+#    log(INFO, text)
+#    if state == "on":
+#        emit_admin(store, "download.learned", {"text": text, "name": name})
+#
+#
+## On 443 the relays see the name. One customer's bytes, not everybody's: a
+## name all customers use a little adds up to as much and is no download. In
+## memory: who downloaded from where is nobody's business to keep.
+#TLS_SEEN = {}
+#
+#
+#def note_tls(store, user_id, name, n, day, catalogue):
+#    name = name.lower().rstrip(".")
+#    if not console_family(name) or store.setting("learn_downloads") == "0":
+#        return
+#    if len(TLS_SEEN) > 20000 or any(k[0] != day for k in list(TLS_SEEN)[:1]):
+#        TLS_SEEN.clear()
+#    key = (day, user_id, name)
+#    TLS_SEEN[key] = TLS_SEEN.get(key, 0) + n
+#    if TLS_SEEN[key] < LEARN_BYTES or not CONSOLE_NAME.fullmatch(name) \
+#            or store.one("SELECT 1 FROM console_hosts WHERE name = ?", (name,)) \
+#            or not learnable(store, name, catalogue):
+#        return
+#    learn(store, name, "check", "carried %d MB for one customer on 443 today"
+#          % (TLS_SEEN[key] // MB))
+#
+#
+#def direct_checks(store):
+#    """The hosts a relay is to try from Iran: the new ones, and once a day
+#    those that were closed."""
+#    if store.setting("learn_downloads") == "0":
+#        return []
+#    old = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds")
+#    return [r["name"] for r in store.q(
+#        "SELECT name FROM console_hosts WHERE state = 'check'"
+#        " OR (state = 'blocked' AND at < ?) ORDER BY name LIMIT 20", (old,))]
+#
+#
+#def note_direct(store, results):
+#    """What a relay found: {name: whether it opens from Iran}. Only for names
+#    that were asked about."""
+#    if not isinstance(results, dict) or not results:
+#        return
+#    for name in direct_checks(store):
+#        if isinstance(results.get(name), bool):
+#            learn(store, name, "on" if results[name] else "blocked",
+#                  "opens from Iran" if results[name] else "does not open from Iran")
 #
 #
 #def console_hosts_cmd(store, args):
@@ -8754,7 +8819,7 @@ exit 0
 #        return "usage: smartdns-panel --downloads [never|on NAME]"
 #    lines = ["learning is %s" % ("off" if store.setting("learn_downloads") == "0" else "on"),
 #             "", "learned:"]
-#    lines += ["  %-6s %-45s %s" % (r["state"], r["name"], r["at"][:16]) for r in store.q(
+#    lines += ["  %-7s %-45s %s" % (r["state"], r["name"], r["at"][:16]) for r in store.q(
 #        "SELECT * FROM console_hosts ORDER BY at")] or ["  none yet"]
 #    lines += ["", "carried by the exits on port 80, last 7 days:"]
 #    lines += ["  %8d MB  %s" % (r["n"] // MB, r["name"]) for r in store.q(
@@ -11430,6 +11495,7 @@ exit 0
 #                record_services(self.store, body.get("services"), CATALOGUE)
 #                record_exit_usage(self.store, body.get("exit_usage"))
 #                record_verdicts(self.store, body.get("verdicts"), CATALOGUE)
+#                note_direct(self.store, body.get("direct_checked"))
 #            except Exception as e:
 #                log_exception("per-service usage not recorded: %r" % e)
 #            try:
@@ -11612,6 +11678,9 @@ exit 0
 #                                    "watch": watch_job(self.store),
 #                                    # The admin panel's service check, if asked.
 #                                    "probe": probe_job(self.store),
+#                                    # New download hosts on 443, to be tried
+#                                    # from Iran before they go direct.
+#                                    "direct_check": direct_checks(self.store),
 #                                    # This relay's tunnel, when the admin
 #                                    # panel is the one to say.
 #                                    "tunnel": relay_tunnel(self.store, who, self.relays,
@@ -15337,6 +15406,87 @@ exit 0
 #    return out
 #
 #
+#def ask_a(name):
+#    """The addresses `name` really has: asked of the public resolvers this
+#    relay uses, since its own would answer with itself."""
+#    query = (b"\1\0\0\1\0\0\0\0\0\0"
+#             + b"".join(bytes([len(p)]) + p.encode() for p in name.split("."))
+#             + b"\0\0\1\0\1")
+#
+#    def skip(data, at):
+#        while data[at]:
+#            if data[at] >= 192:
+#                return at + 2
+#            at += data[at] + 1
+#        return at + 1
+#    for server in current_upstream():
+#        host, _, port = server.partition("#")
+#        qid = os.urandom(2)
+#        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+#            s.settimeout(3)
+#            try:
+#                s.sendto(qid + query, (host, int(port or 53)))
+#                data = s.recvfrom(4096)[0]
+#                if data[:2] != qid or data[3] & 0x0F:
+#                    continue
+#                at, out = skip(data, 12) + 4, []
+#                for _ in range(int.from_bytes(data[6:8], "big")):
+#                    at = skip(data, at)
+#                    kind = int.from_bytes(data[at:at + 2], "big")
+#                    size = int.from_bytes(data[at + 8:at + 10], "big")
+#                    if kind == 1 and size == 4:
+#                        out.append(socket.inet_ntoa(data[at + 10:at + 14]))
+#                    at += 10 + size
+#            except (OSError, IndexError, ValueError):
+#                continue
+#        # Not a filtering page's private address, nor this relay itself.
+#        out = [ip for ip in out if ipaddress.ip_address(ip).is_global
+#               and ip != (CFG or {}).get("SELF_IP")]
+#        if out:
+#            return out
+#    return []
+#
+#
+#def open_direct(name):
+#    """Whether a customer in Iran gets from this name without us what they get
+#    through the exit: its own certificate and the same answer, from most of
+#    its addresses. None when it cannot be said. A datacenter's line is not a
+#    home's, so True is not a promise; False is reason enough to keep routing."""
+#    where = ask_a(name)[:4]
+#    through = tls_probe(name, "127.0.0.1")
+#    if not where or through[0] != "ok":
+#        return None
+#    same = sum(tls_probe(name, ip)[:2] == through[:2] for ip in where)
+#    return same * 2 > len(where)
+#
+#
+#DIRECT = {"busy": False, "done": {}}
+#
+#
+#def start_direct(names):
+#    """Try the hosts the panel asks about, in a thread of its own."""
+#    names = [n for n in names or [] if isinstance(n, str)
+#             and re.fullmatch(r"[a-z0-9.-]{4,253}", n) and n not in DIRECT["done"]][:20]
+#    if not names or DIRECT["busy"]:
+#        return False
+#    DIRECT["busy"] = True
+#
+#    def run():
+#        try:
+#            for n in names:
+#                ok = open_direct(n)
+#                log(INFO, "%s from here without the exit: %s" % (
+#                    n, {True: "open", False: "closed", None: "not known"}[ok]))
+#                if ok is not None:
+#                    DIRECT["done"][n] = ok
+#        except Exception as e:
+#            log(WARN, "download hosts not tried: %s" % e)
+#        finally:
+#            DIRECT["busy"] = False
+#    threading.Thread(target=run, daemon=True).start()
+#    return True
+#
+#
 ## The admin panel's service check, from here: each host through this relay's
 ## own 443 - the customer's way, the tunnel or the direct line to the exit
 ## included - once per request, in a thread of its own.
@@ -17401,6 +17551,9 @@ exit 0
 #    finished = WATCH_DONE["result"]
 #    if finished:
 #        payload["watch_result"] = finished
+#    tried = dict(DIRECT["done"])
+#    if tried:
+#        payload["direct_checked"] = tried
 #    checked = PROBE_DONE["result"]
 #    if checked:
 #        payload["probe_result"] = checked
@@ -17479,6 +17632,12 @@ exit 0
 #        WATCH_DONE["result"] = None
 #    if checked and PROBE_DONE["result"] is checked:
 #        PROBE_DONE["result"] = None
+#    for n in tried:
+#        DIRECT["done"].pop(n, None)
+#    try:
+#        start_direct(answer.get("direct_check"))
+#    except Exception as e:
+#        log(WARN, "download hosts not tried: %s" % e)
 #    try:
 #        start_watch(answer.get("watch"))
 #    except Exception as e:
