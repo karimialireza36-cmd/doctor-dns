@@ -8926,7 +8926,10 @@ exit 0
 #    """Keep a host as `state`, unless too many were in one day already."""
 #    since = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds")
 #    known = store.one("SELECT state FROM console_hosts WHERE name = ?", (name,))
-#    today = store.one("SELECT COUNT(*) AS n FROM console_hosts WHERE at >= ?", (since,))["n"]
+#    # Not the closed ones: each is asked again every day, and a handful of them
+#    # would leave no place for a new name ever after.
+#    today = store.one("SELECT COUNT(*) AS n FROM console_hosts WHERE at >= ?"
+#                      " AND state <> 'blocked'", (since,))["n"]
 #    if not known and today >= LEARN_PER_DAY:
 #        log(WARN, "download host %s not learned: %d today already" % (name, today))
 #        return
@@ -8998,8 +9001,9 @@ exit 0
 #def name_state(store, name, n, catalogue):
 #    """Where a name stands, for the alert: its state in console_hosts, or why
 #    it has none - a port that names no host, a download that should not have
-#    come here at all, no game's, not big enough yet, a sign-in or the like
-#    ("keep"), or over the day's number of new ones ("wait")."""
+#    come here at all, no game's, not big enough yet, one that is never learned
+#    ("keep": a sign-in, a whole domain, routed on purpose, the operator's own),
+#    or over the day's number of new ones ("wait")."""
 #    if name in PORT_SERVICES:
 #        return "port"
 #    row = store.one("SELECT state FROM console_hosts WHERE name = ?", (name,))
@@ -9007,9 +9011,10 @@ exit 0
 #                or store.setting("learn_games") != "0"):
 #        return row["state"]
 #    hit = covering(name, catalogue)
-#    if hit and hit[1].get("section", hit[0].get("section")) == "downloads":
+#    section = hit[1].get("section", hit[0].get("section")) if hit else None
+#    if section == "downloads":
 #        return "download"
-#    if not hit or not (console_family(name) or game_host(name, catalogue)):
+#    if section != "games":
 #        return "other"
 #    if not learnable(store, name, catalogue):
 #        return "keep"
@@ -22620,6 +22625,10 @@ exit 0
 #        copy = sqlite3.connect(path)
 #        try:
 #            copy.execute("DELETE FROM metrics")
+#            # Today's names of the customers over the day's limit (the panel's
+#            # keep_heavy): not there before that panel has started once.
+#            if copy.execute("SELECT 1 FROM sqlite_master WHERE name = 'heavy_names'").fetchone():
+#                copy.execute("DELETE FROM heavy_names")
 #            copy.commit()
 #            copy.execute("VACUUM")
 #        finally:

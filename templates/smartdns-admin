@@ -556,6 +556,10 @@ class Store:
         copy = sqlite3.connect(path)
         try:
             copy.execute("DELETE FROM metrics")
+            # Today's names of the customers over the day's limit (the panel's
+            # keep_heavy): not there before that panel has started once.
+            if copy.execute("SELECT 1 FROM sqlite_master WHERE name = 'heavy_names'").fetchone():
+                copy.execute("DELETE FROM heavy_names")
             copy.commit()
             copy.execute("VACUUM")
         finally:
