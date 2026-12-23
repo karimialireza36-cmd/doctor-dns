@@ -444,6 +444,24 @@ CREATE TABLE IF NOT EXISTS heavy_names (
     PRIMARY KEY (user_id, day, name)
 );
 
+-- Names games ask that nothing here knows (lab branch, record_found): the
+-- routed name they were asked right after, the most accounts one relay counted
+-- in a day, and how the name does from Iran. Never who asked.
+CREATE TABLE IF NOT EXISTS found_names (
+    name     TEXT PRIMARY KEY,
+    near     TEXT NOT NULL DEFAULT '',
+    service  TEXT NOT NULL DEFAULT '',
+    accounts INTEGER NOT NULL DEFAULT 0,
+    -- untried, unknown, open, refused, choked: find_verdict in smartdns-sync.
+    verdict  TEXT NOT NULL,
+    detail   TEXT NOT NULL DEFAULT '',
+    first_at TEXT NOT NULL,
+    last_at  TEXT NOT NULL,
+    told     INTEGER NOT NULL DEFAULT 0,
+    -- new; try: the operator wants it tried; added; never.
+    state    TEXT NOT NULL DEFAULT 'new'
+);
+
 -- Online stats (lab branch, karimialireza36-cmd/doctor-dns), for the
 -- operator's key only. How each customer's connections to a service ended,
 -- per day: ok carried, sni_denied a name port 443 does not carry,
@@ -1895,6 +1913,7 @@ class Store:
         copy = sqlite3.connect(path)
         copy.execute("DELETE FROM metrics")
         copy.execute("DELETE FROM heavy_names")
+        copy.execute("DELETE FROM found_names WHERE state = 'new'")
         copy.commit()
         copy.execute("VACUUM")
         copy.close()
@@ -4206,6 +4225,187 @@ def console_hosts_cmd(store, args, catalogue=()):
     return "\n".join(lines)
 
 
+# ------------------------------------------------- names nothing here knows
+# What the relays' finder reports (smartdns-sync, "the finder"): names games
+# ask that no rule is about. Shown to the operator, who adds one or not;
+# nothing is routed by itself - this service is for games, and a name that is
+# choked in Iran may be so because Iran filters it.
+FOUND_MAX = 500
+FOUND_KEEP_DAYS = 14
+FOUND_TOLD_PER_DAY = 10
+# Accounts newer than this are not counted: a free trial costs nothing, and
+# two of them would be enough to have a name of one's choosing looked at.
+FOUND_AGE_DAYS = 3
+FOUND_VERDICTS = ("untried", "unknown", "open", "refused", "choked")
+FOUND_WORDS = {"refused": "answers Iran differently", "choked": "does not get through from Iran"
+               " - may be filtered", "open": "opens from the relay", "unknown": "could not be told",
+               "untried": "not tried"}
+
+
+def find_wanted(store):
+    """What the relays are told about the finder: None while it is off."""
+    if store.setting("find_names") != "1":
+        return None
+    young = (datetime.now(timezone.utc) - timedelta(days=FOUND_AGE_DAYS)
+             ).isoformat(timespec="seconds")
+    return {"on": True,
+            "skip": [r["id"] for r in store.q("SELECT id FROM users WHERE created_at > ?",
+                                              (young,))],
+            "try": [r["name"] for r in store.q(
+                "SELECT name FROM found_names WHERE state = 'try' ORDER BY name LIMIT 20")]}
+
+
+def found_known(store, name, catalogue):
+    """Why a name is none of the finder's business, or None: the catalogue,
+    the operator's own domains, a separate resolver or a block covers it."""
+    parts = name.split(".")
+    tails = {".".join(parts[i:]) for i in range(len(parts))}
+    if covering(name, catalogue):
+        return "in the catalogue"
+    if tails & set(store.custom_domains()):
+        return "one of your own domains"
+    if tails & set(store.dns_forwards()):
+        return "has a resolver of its own"
+    if tails & {r["domain"] for r in store.q("SELECT domain FROM blocked_domains")} \
+            or any(tails & {d for d in b.get("domains") or []} for b in BLOCKS) \
+            or any(tails & blocklist_names(n) for n in BLOCKLISTS):
+        return "blocked"
+    return None
+
+
+def beside_game(store, near, catalogue):
+    """The service of the routed name a found one was asked after, if that is
+    a game's or the operator's own; None for anything else."""
+    hit = covering(near, catalogue)
+    if hit:
+        return hit[0]["key"] if hit[1].get("section", hit[0].get("section")) == "games" else None
+    parts = near.split(".")
+    own = {".".join(parts[i:]) for i in range(len(parts))} & set(store.custom_domains())
+    return "custom" if own else None
+
+
+def record_found(store, rows, catalogue):
+    """A relay's report: [[name, routed name before it, accounts, verdict,
+    detail], ...]."""
+    if not isinstance(rows, list) or store.setting("find_names") != "1":
+        return
+    for row in rows[:50]:
+        if not isinstance(row, list) or len(row) != 5:
+            continue
+        name, near, accounts, verdict, detail = row
+        if not isinstance(name, str) or not CONSOLE_NAME.fullmatch(name.replace("_", "a")) \
+                or type(accounts) is not int or not 0 <= accounts <= 100000 \
+                or verdict not in FOUND_VERDICTS or not isinstance(near, str):
+            continue
+        had = store.one("SELECT * FROM found_names WHERE name = ?", (name,))
+        if had and had["state"] in ("added", "never"):
+            continue
+        asked = bool(had and had["state"] == "try")
+        service = beside_game(store, near[:253], catalogue)
+        if (service is None and not asked) or found_known(store, name, catalogue):
+            continue
+        if not had and store.one("SELECT COUNT(*) AS n FROM found_names")["n"] >= FOUND_MAX:
+            # The least telling goes first; a decision never does.
+            store.run("DELETE FROM found_names WHERE name IN (SELECT name FROM found_names"
+                      " WHERE state = 'new' ORDER BY verdict IN ('refused', 'choked'),"
+                      " accounts, last_at LIMIT 1)")
+        # One relay's line may choke what another's does not: the worse stays.
+        # So does what was tried, when another relay has not got to it.
+        worst = max((verdict, had["verdict"] if had and not asked else "untried"),
+                    key=FOUND_VERDICTS.index)
+        detail = re.sub(r"[^ -~]", "", str(detail))[:120] if worst == verdict else had["detail"]
+        store.run("INSERT INTO found_names (name, near, service, accounts, verdict, detail,"
+                  " first_at, last_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+                  " ON CONFLICT(name) DO UPDATE SET accounts = max(accounts, excluded.accounts),"
+                  " near = CASE WHEN excluded.near = '' THEN near ELSE excluded.near END,"
+                  " service = CASE WHEN excluded.service = '' THEN service"
+                  "  ELSE excluded.service END,"
+                  " verdict = excluded.verdict, detail = excluded.detail,"
+                  " last_at = excluded.last_at, state = 'new'",
+                  (name, near[:253], service or "", accounts, worst, detail, now(), now()))
+        tell_found(store, name)
+
+
+def tell_found(store, name):
+    """The operator's bots, once a name, and only of one that fails."""
+    row = store.one("SELECT * FROM found_names WHERE name = ?", (name,))
+    since = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds")
+    if row["told"] or row["verdict"] not in ("refused", "choked") or store.one(
+            "SELECT COUNT(*) AS n FROM found_names WHERE told = 1 AND first_at >= ?",
+            (since,))["n"] >= FOUND_TOLD_PER_DAY:
+        return
+    store.run("UPDATE found_names SET told = 1 WHERE name = ?", (name,))
+    text = "%s %s (%s); asked by %d accounts after %s" % (
+        name, FOUND_WORDS[row["verdict"]], row["detail"], row["accounts"], row["near"] or "-")
+    log(INFO, "unknown game name: " + text)
+    emit_admin(store, "name.found", {"text": text, "name": name, "service": row["service"],
+                                     "near": row["near"], "accounts": row["accounts"],
+                                     "verdict": row["verdict"]})
+
+
+def prune_found(store):
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=FOUND_KEEP_DAYS)
+              ).isoformat(timespec="seconds")
+    store.run("DELETE FROM found_names WHERE state = 'new' AND last_at < ?", (cutoff,))
+
+
+def found_cmd(store, args, catalogue=()):
+    """`smartdns-panel --found [on|off | add|never|try|forget NAME]`: the
+    switch, what was found, and what the operator says of a name."""
+    usage = "usage: smartdns-panel --found [on|off | add|never|try|forget NAME]"
+    if len(args) == 1 and args[0] in ("on", "off"):
+        store.set_setting("find_names", "1" if args[0] == "on" else "0")
+        return "looking for unknown game names: %s - the relays have it within a minute" % args[0]
+    if len(args) == 2 and args[0] in ("add", "never", "try", "forget"):
+        name = args[1].strip().lower().rstrip(".")
+        if not CONSOLE_NAME.fullmatch(name.replace("_", "a")):
+            return "not a host name: %s" % name
+        if args[0] == "forget":
+            store.run("DELETE FROM found_names WHERE name = ?", (name,))
+            return "%s: forgotten" % name
+        known = found_known(store, name, catalogue)
+        if known and args[0] != "never":
+            return "%s: nothing done - %s" % (name, known)
+        if args[0] == "add" and name in SHARED_CDN:
+            return "%s: nothing done - a whole CDN, not one host" % name
+        state = {"add": "added"}.get(args[0], args[0])
+        store.run("INSERT INTO found_names (name, verdict, first_at, last_at, state)"
+                  " VALUES (?, 'untried', ?, ?, ?)"
+                  " ON CONFLICT(name) DO UPDATE SET state = excluded.state",
+                  (name, now(), now(), state))
+        if args[0] != "add":
+            return "%s: %s" % (name, "the relays try it within a few minutes"
+                               if args[0] == "try" else "never shown again")
+        store.run("INSERT INTO custom_domains (domain, note, added_at) VALUES (?, ?, ?)",
+                  (name, "found", now()))
+        # Whether anybody gets it is the templates' to say, not ours.
+        on = [t["name"] for t in store.q("SELECT id, name FROM templates ORDER BY id")
+              if name in store.custom_for(t["id"])]
+        return ("%s: added to your own domains, with every name under it - the relays have it"
+                " within a minute\nrouted in: %s\nfor another template, tick it on the"
+                " template's page, or put it in a group on the domains page"
+                % (name, ", ".join(on) or "no template"))
+    if args and args != ["all"]:
+        return usage
+    rows = store.q("SELECT * FROM found_names ORDER BY verdict IN ('refused', 'choked') DESC,"
+                   " accounts DESC, name")
+    new = [r for r in rows if r["state"] in ("new", "try")]
+    failing = [r for r in new if r["verdict"] in ("refused", "choked") or r["state"] == "try"]
+    show = new if args else failing
+    lines = ["looking is %s" % ("on" if store.setting("find_names") == "1" else "off"), ""]
+    lines += ["%-8s %3d accounts  %-45s after %s%s\n%14s%s: %s" % (
+        r["verdict"], r["accounts"], r["name"], r["near"] or "-",
+        " (%s)" % r["service"] if r["service"] else "", "", FOUND_WORDS[r["verdict"]],
+        r["detail"] or "-") for r in show] or ["nothing found"]
+    if len(new) > len(show):
+        lines += ["", "%d more that open, or could not be tried: --found all"
+                  % (len(new) - len(show))]
+    lines += ["", "decided: "] + ["  %-6s %s" % (r["state"], r["name"]) for r in rows
+                                  if r["state"] in ("added", "never")] \
+        if any(r["state"] in ("added", "never") for r in rows) else []
+    return "\n".join(lines)
+
+
 def record_dns(store, relay, seen):
     """A relay's DNS counters, {ip: bytes}: an address whose count moved has
     had its queries reach us, which is what the customer's page reports."""
@@ -4425,6 +4625,7 @@ def prune_usage(store):
     store.run("DELETE FROM alerts WHERE at < ?", ((now_t - timedelta(days=30)).isoformat(
         timespec="seconds"),))
     prune_qlog(store)
+    prune_found(store)
     store.run("DELETE FROM doh_users WHERE day < ?", (cutoff,))
 
 
@@ -6882,6 +7083,10 @@ class API(http.server.BaseHTTPRequestHandler):
             except Exception as e:
                 log_exception("DNS counts not recorded: %r" % e)
             try:
+                record_found(self.store, body.get("found"), CATALOGUE)
+            except Exception as e:
+                log_exception("found names not recorded: %r" % e)
+            try:
                 record_qlog(self.store, body.get("qlog"), CATALOGUE)
             except Exception as e:
                 log_exception("DNS report not recorded: %r" % e)
@@ -7059,6 +7264,9 @@ class API(http.server.BaseHTTPRequestHandler):
                                     # New download hosts on 443, to be tried
                                     # from Iran before they go direct.
                                     "direct_check": direct_checks(self.store),
+                                    # Whether to look for names games ask
+                                    # that nothing here knows.
+                                    "find": find_wanted(self.store),
                                     # This relay's tunnel, when the admin
                                     # panel is the one to say.
                                     "tunnel": relay_tunnel(self.store, who, self.relays,
@@ -9160,6 +9368,10 @@ def main():
         sys.exit(make_key())
     if sys.argv[1:2] == ["--downloads"]:
         print(console_hosts_cmd(Store(DB), sys.argv[2:], load_catalogue()))
+        return
+    if sys.argv[1:2] == ["--found"]:
+        BLOCKS[:] = load_blocks()
+        print(found_cmd(Store(DB), sys.argv[2:], load_catalogue()))
         return
     cfg = load_config()
     os.makedirs(os.path.dirname(DB), exist_ok=True)

@@ -560,6 +560,10 @@ class Store:
             # keep_heavy): not there before that panel has started once.
             if copy.execute("SELECT 1 FROM sqlite_master WHERE name = 'heavy_names'").fetchone():
                 copy.execute("DELETE FROM heavy_names")
+            # Nor the names the finder is only wondering about; what the
+            # operator decided about one goes with the rest.
+            if copy.execute("SELECT 1 FROM sqlite_master WHERE name = 'found_names'").fetchone():
+                copy.execute("DELETE FROM found_names WHERE state = 'new'")
             copy.commit()
             copy.execute("VACUUM")
         finally:
@@ -5310,7 +5314,7 @@ def ago(ts):
     return "%d روز پیش" % (secs // 86400)
 
 
-def tls_probe(host, address=None, timeout=6.0):
+def tls_probe(host, address=None, timeout=6.0, port=443):
     """Whether `host` answers HTTPS from here: ["ok", "HTTP 200", ms], or
     ["fail", how, ms]. At `address` when given - a relay's own 443, which is
     the customer's way through - and otherwise wherever the name resolves.
@@ -5321,7 +5325,7 @@ def tls_probe(host, address=None, timeout=6.0):
     def done(state, detail):
         return [state, detail, int((time.monotonic() - t0) * 1000)]
     try:
-        where = address or socket.getaddrinfo(host, 443, socket.AF_INET,
+        where = address or socket.getaddrinfo(host, port, socket.AF_INET,
                                               socket.SOCK_STREAM)[0][4][0]
     except (OSError, UnicodeError):
         return done("fail", "no address")
@@ -5330,7 +5334,7 @@ def tls_probe(host, address=None, timeout=6.0):
         # and connecting there would only reach this machine or its network.
         return done("fail", "local address")
     try:
-        raw = socket.create_connection((where, 443), timeout=timeout)
+        raw = socket.create_connection((where, port), timeout=timeout)
     except socket.timeout:
         return done("fail", "timeout")
     except ConnectionRefusedError:

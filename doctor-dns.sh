@@ -5340,6 +5340,24 @@ exit 0
 #    PRIMARY KEY (user_id, day, name)
 #);
 #
+#-- Names games ask that nothing here knows (lab branch, record_found): the
+#-- routed name they were asked right after, the most accounts one relay counted
+#-- in a day, and how the name does from Iran. Never who asked.
+#CREATE TABLE IF NOT EXISTS found_names (
+#    name     TEXT PRIMARY KEY,
+#    near     TEXT NOT NULL DEFAULT '',
+#    service  TEXT NOT NULL DEFAULT '',
+#    accounts INTEGER NOT NULL DEFAULT 0,
+#    -- untried, unknown, open, refused, choked: find_verdict in smartdns-sync.
+#    verdict  TEXT NOT NULL,
+#    detail   TEXT NOT NULL DEFAULT '',
+#    first_at TEXT NOT NULL,
+#    last_at  TEXT NOT NULL,
+#    told     INTEGER NOT NULL DEFAULT 0,
+#    -- new; try: the operator wants it tried; added; never.
+#    state    TEXT NOT NULL DEFAULT 'new'
+#);
+#
 #-- Online stats (lab branch, karimialireza36-cmd/doctor-dns), for the
 #-- operator's key only. How each customer's connections to a service ended,
 #-- per day: ok carried, sni_denied a name port 443 does not carry,
@@ -6791,6 +6809,7 @@ exit 0
 #        copy = sqlite3.connect(path)
 #        copy.execute("DELETE FROM metrics")
 #        copy.execute("DELETE FROM heavy_names")
+#        copy.execute("DELETE FROM found_names WHERE state = 'new'")
 #        copy.commit()
 #        copy.execute("VACUUM")
 #        copy.close()
@@ -9102,6 +9121,187 @@ exit 0
 #    return "\n".join(lines)
 #
 #
+## ------------------------------------------------- names nothing here knows
+## What the relays' finder reports (smartdns-sync, "the finder"): names games
+## ask that no rule is about. Shown to the operator, who adds one or not;
+## nothing is routed by itself - this service is for games, and a name that is
+## choked in Iran may be so because Iran filters it.
+#FOUND_MAX = 500
+#FOUND_KEEP_DAYS = 14
+#FOUND_TOLD_PER_DAY = 10
+## Accounts newer than this are not counted: a free trial costs nothing, and
+## two of them would be enough to have a name of one's choosing looked at.
+#FOUND_AGE_DAYS = 3
+#FOUND_VERDICTS = ("untried", "unknown", "open", "refused", "choked")
+#FOUND_WORDS = {"refused": "answers Iran differently", "choked": "does not get through from Iran"
+#               " - may be filtered", "open": "opens from the relay", "unknown": "could not be told",
+#               "untried": "not tried"}
+#
+#
+#def find_wanted(store):
+#    """What the relays are told about the finder: None while it is off."""
+#    if store.setting("find_names") != "1":
+#        return None
+#    young = (datetime.now(timezone.utc) - timedelta(days=FOUND_AGE_DAYS)
+#             ).isoformat(timespec="seconds")
+#    return {"on": True,
+#            "skip": [r["id"] for r in store.q("SELECT id FROM users WHERE created_at > ?",
+#                                              (young,))],
+#            "try": [r["name"] for r in store.q(
+#                "SELECT name FROM found_names WHERE state = 'try' ORDER BY name LIMIT 20")]}
+#
+#
+#def found_known(store, name, catalogue):
+#    """Why a name is none of the finder's business, or None: the catalogue,
+#    the operator's own domains, a separate resolver or a block covers it."""
+#    parts = name.split(".")
+#    tails = {".".join(parts[i:]) for i in range(len(parts))}
+#    if covering(name, catalogue):
+#        return "in the catalogue"
+#    if tails & set(store.custom_domains()):
+#        return "one of your own domains"
+#    if tails & set(store.dns_forwards()):
+#        return "has a resolver of its own"
+#    if tails & {r["domain"] for r in store.q("SELECT domain FROM blocked_domains")} \
+#            or any(tails & {d for d in b.get("domains") or []} for b in BLOCKS) \
+#            or any(tails & blocklist_names(n) for n in BLOCKLISTS):
+#        return "blocked"
+#    return None
+#
+#
+#def beside_game(store, near, catalogue):
+#    """The service of the routed name a found one was asked after, if that is
+#    a game's or the operator's own; None for anything else."""
+#    hit = covering(near, catalogue)
+#    if hit:
+#        return hit[0]["key"] if hit[1].get("section", hit[0].get("section")) == "games" else None
+#    parts = near.split(".")
+#    own = {".".join(parts[i:]) for i in range(len(parts))} & set(store.custom_domains())
+#    return "custom" if own else None
+#
+#
+#def record_found(store, rows, catalogue):
+#    """A relay's report: [[name, routed name before it, accounts, verdict,
+#    detail], ...]."""
+#    if not isinstance(rows, list) or store.setting("find_names") != "1":
+#        return
+#    for row in rows[:50]:
+#        if not isinstance(row, list) or len(row) != 5:
+#            continue
+#        name, near, accounts, verdict, detail = row
+#        if not isinstance(name, str) or not CONSOLE_NAME.fullmatch(name.replace("_", "a")) \
+#                or type(accounts) is not int or not 0 <= accounts <= 100000 \
+#                or verdict not in FOUND_VERDICTS or not isinstance(near, str):
+#            continue
+#        had = store.one("SELECT * FROM found_names WHERE name = ?", (name,))
+#        if had and had["state"] in ("added", "never"):
+#            continue
+#        asked = bool(had and had["state"] == "try")
+#        service = beside_game(store, near[:253], catalogue)
+#        if (service is None and not asked) or found_known(store, name, catalogue):
+#            continue
+#        if not had and store.one("SELECT COUNT(*) AS n FROM found_names")["n"] >= FOUND_MAX:
+#            # The least telling goes first; a decision never does.
+#            store.run("DELETE FROM found_names WHERE name IN (SELECT name FROM found_names"
+#                      " WHERE state = 'new' ORDER BY verdict IN ('refused', 'choked'),"
+#                      " accounts, last_at LIMIT 1)")
+#        # One relay's line may choke what another's does not: the worse stays.
+#        # So does what was tried, when another relay has not got to it.
+#        worst = max((verdict, had["verdict"] if had and not asked else "untried"),
+#                    key=FOUND_VERDICTS.index)
+#        detail = re.sub(r"[^ -~]", "", str(detail))[:120] if worst == verdict else had["detail"]
+#        store.run("INSERT INTO found_names (name, near, service, accounts, verdict, detail,"
+#                  " first_at, last_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+#                  " ON CONFLICT(name) DO UPDATE SET accounts = max(accounts, excluded.accounts),"
+#                  " near = CASE WHEN excluded.near = '' THEN near ELSE excluded.near END,"
+#                  " service = CASE WHEN excluded.service = '' THEN service"
+#                  "  ELSE excluded.service END,"
+#                  " verdict = excluded.verdict, detail = excluded.detail,"
+#                  " last_at = excluded.last_at, state = 'new'",
+#                  (name, near[:253], service or "", accounts, worst, detail, now(), now()))
+#        tell_found(store, name)
+#
+#
+#def tell_found(store, name):
+#    """The operator's bots, once a name, and only of one that fails."""
+#    row = store.one("SELECT * FROM found_names WHERE name = ?", (name,))
+#    since = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds")
+#    if row["told"] or row["verdict"] not in ("refused", "choked") or store.one(
+#            "SELECT COUNT(*) AS n FROM found_names WHERE told = 1 AND first_at >= ?",
+#            (since,))["n"] >= FOUND_TOLD_PER_DAY:
+#        return
+#    store.run("UPDATE found_names SET told = 1 WHERE name = ?", (name,))
+#    text = "%s %s (%s); asked by %d accounts after %s" % (
+#        name, FOUND_WORDS[row["verdict"]], row["detail"], row["accounts"], row["near"] or "-")
+#    log(INFO, "unknown game name: " + text)
+#    emit_admin(store, "name.found", {"text": text, "name": name, "service": row["service"],
+#                                     "near": row["near"], "accounts": row["accounts"],
+#                                     "verdict": row["verdict"]})
+#
+#
+#def prune_found(store):
+#    cutoff = (datetime.now(timezone.utc) - timedelta(days=FOUND_KEEP_DAYS)
+#              ).isoformat(timespec="seconds")
+#    store.run("DELETE FROM found_names WHERE state = 'new' AND last_at < ?", (cutoff,))
+#
+#
+#def found_cmd(store, args, catalogue=()):
+#    """`smartdns-panel --found [on|off | add|never|try|forget NAME]`: the
+#    switch, what was found, and what the operator says of a name."""
+#    usage = "usage: smartdns-panel --found [on|off | add|never|try|forget NAME]"
+#    if len(args) == 1 and args[0] in ("on", "off"):
+#        store.set_setting("find_names", "1" if args[0] == "on" else "0")
+#        return "looking for unknown game names: %s - the relays have it within a minute" % args[0]
+#    if len(args) == 2 and args[0] in ("add", "never", "try", "forget"):
+#        name = args[1].strip().lower().rstrip(".")
+#        if not CONSOLE_NAME.fullmatch(name.replace("_", "a")):
+#            return "not a host name: %s" % name
+#        if args[0] == "forget":
+#            store.run("DELETE FROM found_names WHERE name = ?", (name,))
+#            return "%s: forgotten" % name
+#        known = found_known(store, name, catalogue)
+#        if known and args[0] != "never":
+#            return "%s: nothing done - %s" % (name, known)
+#        if args[0] == "add" and name in SHARED_CDN:
+#            return "%s: nothing done - a whole CDN, not one host" % name
+#        state = {"add": "added"}.get(args[0], args[0])
+#        store.run("INSERT INTO found_names (name, verdict, first_at, last_at, state)"
+#                  " VALUES (?, 'untried', ?, ?, ?)"
+#                  " ON CONFLICT(name) DO UPDATE SET state = excluded.state",
+#                  (name, now(), now(), state))
+#        if args[0] != "add":
+#            return "%s: %s" % (name, "the relays try it within a few minutes"
+#                               if args[0] == "try" else "never shown again")
+#        store.run("INSERT INTO custom_domains (domain, note, added_at) VALUES (?, ?, ?)",
+#                  (name, "found", now()))
+#        # Whether anybody gets it is the templates' to say, not ours.
+#        on = [t["name"] for t in store.q("SELECT id, name FROM templates ORDER BY id")
+#              if name in store.custom_for(t["id"])]
+#        return ("%s: added to your own domains, with every name under it - the relays have it"
+#                " within a minute\nrouted in: %s\nfor another template, tick it on the"
+#                " template's page, or put it in a group on the domains page"
+#                % (name, ", ".join(on) or "no template"))
+#    if args and args != ["all"]:
+#        return usage
+#    rows = store.q("SELECT * FROM found_names ORDER BY verdict IN ('refused', 'choked') DESC,"
+#                   " accounts DESC, name")
+#    new = [r for r in rows if r["state"] in ("new", "try")]
+#    failing = [r for r in new if r["verdict"] in ("refused", "choked") or r["state"] == "try"]
+#    show = new if args else failing
+#    lines = ["looking is %s" % ("on" if store.setting("find_names") == "1" else "off"), ""]
+#    lines += ["%-8s %3d accounts  %-45s after %s%s\n%14s%s: %s" % (
+#        r["verdict"], r["accounts"], r["name"], r["near"] or "-",
+#        " (%s)" % r["service"] if r["service"] else "", "", FOUND_WORDS[r["verdict"]],
+#        r["detail"] or "-") for r in show] or ["nothing found"]
+#    if len(new) > len(show):
+#        lines += ["", "%d more that open, or could not be tried: --found all"
+#                  % (len(new) - len(show))]
+#    lines += ["", "decided: "] + ["  %-6s %s" % (r["state"], r["name"]) for r in rows
+#                                  if r["state"] in ("added", "never")] \
+#        if any(r["state"] in ("added", "never") for r in rows) else []
+#    return "\n".join(lines)
+#
+#
 #def record_dns(store, relay, seen):
 #    """A relay's DNS counters, {ip: bytes}: an address whose count moved has
 #    had its queries reach us, which is what the customer's page reports."""
@@ -9321,6 +9521,7 @@ exit 0
 #    store.run("DELETE FROM alerts WHERE at < ?", ((now_t - timedelta(days=30)).isoformat(
 #        timespec="seconds"),))
 #    prune_qlog(store)
+#    prune_found(store)
 #    store.run("DELETE FROM doh_users WHERE day < ?", (cutoff,))
 #
 #
@@ -11778,6 +11979,10 @@ exit 0
 #            except Exception as e:
 #                log_exception("DNS counts not recorded: %r" % e)
 #            try:
+#                record_found(self.store, body.get("found"), CATALOGUE)
+#            except Exception as e:
+#                log_exception("found names not recorded: %r" % e)
+#            try:
 #                record_qlog(self.store, body.get("qlog"), CATALOGUE)
 #            except Exception as e:
 #                log_exception("DNS report not recorded: %r" % e)
@@ -11955,6 +12160,9 @@ exit 0
 #                                    # New download hosts on 443, to be tried
 #                                    # from Iran before they go direct.
 #                                    "direct_check": direct_checks(self.store),
+#                                    # Whether to look for names games ask
+#                                    # that nothing here knows.
+#                                    "find": find_wanted(self.store),
 #                                    # This relay's tunnel, when the admin
 #                                    # panel is the one to say.
 #                                    "tunnel": relay_tunnel(self.store, who, self.relays,
@@ -14057,6 +14265,10 @@ exit 0
 #    if sys.argv[1:2] == ["--downloads"]:
 #        print(console_hosts_cmd(Store(DB), sys.argv[2:], load_catalogue()))
 #        return
+#    if sys.argv[1:2] == ["--found"]:
+#        BLOCKS[:] = load_blocks()
+#        print(found_cmd(Store(DB), sys.argv[2:], load_catalogue()))
+#        return
 #    cfg = load_config()
 #    os.makedirs(os.path.dirname(DB), exist_ok=True)
 #    store = Store(DB)
@@ -15558,7 +15770,7 @@ exit 0
 #    WATCH_DONE["result"] = {"id": job["id"], "text": text or "(nothing seen)"}
 #
 #
-#def tls_probe(host, address=None, timeout=6.0):
+#def tls_probe(host, address=None, timeout=6.0, port=443):
 #    """Whether `host` answers HTTPS from here: ["ok", "HTTP 200", ms], or
 #    ["fail", how, ms]. At `address` when given - a relay's own 443, which is
 #    the customer's way through - and otherwise wherever the name resolves.
@@ -15569,7 +15781,7 @@ exit 0
 #    def done(state, detail):
 #        return [state, detail, int((time.monotonic() - t0) * 1000)]
 #    try:
-#        where = address or socket.getaddrinfo(host, 443, socket.AF_INET,
+#        where = address or socket.getaddrinfo(host, port, socket.AF_INET,
 #                                              socket.SOCK_STREAM)[0][4][0]
 #    except (OSError, UnicodeError):
 #        return done("fail", "no address")
@@ -15578,7 +15790,7 @@ exit 0
 #        # and connecting there would only reach this machine or its network.
 #        return done("fail", "local address")
 #    try:
-#        raw = socket.create_connection((where, 443), timeout=timeout)
+#        raw = socket.create_connection((where, port), timeout=timeout)
 #    except socket.timeout:
 #        return done("fail", "timeout")
 #    except ConnectionRefusedError:
@@ -16232,11 +16444,12 @@ exit 0
 #            continue
 #
 #
-#def qlog_watch(ips):
-#    """Keep smartdns-watch running for exactly these addresses."""
+#def keep_watch(box, ips, reader, what=""):
+#    """Keep one smartdns-watch running for exactly these addresses; `box`
+#    holds its process and targets. For no address, none runs."""
 #    want = frozenset(i for i in ips or () if re.fullmatch(r"[0-9.]{7,15}", str(i)))
-#    proc = QLOG["proc"]
-#    if want == QLOG["targets"] and (not want or (proc and proc.poll() is None)):
+#    proc = box["proc"]
+#    if want == box["targets"] and (not want or (proc and proc.poll() is None)):
 #        return
 #    if proc and proc.poll() is None:
 #        proc.terminate()
@@ -16244,13 +16457,19 @@ exit 0
 #            proc.wait(5)
 #        except subprocess.TimeoutExpired:
 #            proc.kill()
-#    QLOG["proc"], QLOG["targets"] = None, want
+#    box["proc"], box["targets"] = None, want
 #    if want and os.path.exists(WATCH):
 #        proc = subprocess.Popen([WATCH, "--json"] + sorted(want), stdout=subprocess.PIPE,
 #                                stderr=subprocess.DEVNULL, text=True)
-#        QLOG["proc"] = proc
-#        threading.Thread(target=qlog_reader, args=(proc,), daemon=True).start()
-#        log(INFO, "keeping the DNS report for %d address(es)" % len(want))
+#        box["proc"] = proc
+#        threading.Thread(target=reader, args=(proc,), daemon=True).start()
+#        if what:
+#            log(INFO, "%s for %d address(es)" % (what, len(want)))
+#
+#
+#def qlog_watch(ips):
+#    """Keep smartdns-watch running for exactly these addresses."""
+#    keep_watch(QLOG, ips, qlog_reader, "keeping the DNS report")
 #
 #
 #def take_qlog():
@@ -16290,6 +16509,285 @@ exit 0
 #        except OSError:
 #            pass
 #    return {k: dict(v) for k, v in DOH_PENDING.items()}
+#
+#
+## ---------------------------------------------------------------- the finder
+## Names a game needs that nothing here knows (lab branch,
+## karimialireza36-cmd/doctor-dns). A game whose sign-in page pulls its files
+## from a host the catalogue lacks opens white: the name goes direct, Iran's
+## line chokes it, and nobody hears of it until a customer writes in. With the
+## switch on in the panel (`smartdns-panel --found on`; off as shipped) this
+## relay looks at the names that went direct with no rule about them, right
+## after a routed one of the same account, and tells the panel the ones more
+## than one account asks. It only reports: nothing here is ever routed.
+##
+## Who asked what stays in this process's memory, for a day at most: the panel
+## is told a name, the routed name before it and how many accounts.
+#FIND_NEAR = 60          # seconds after a routed name that still count as beside it
+#FIND_ACCOUNTS = 2       # fewer accounts than this is one person's browsing
+#FIND_NAMES = 5000       # names kept in a day...
+#FIND_PER_ACCOUNT = 300  # ...and how many of them one account may bring
+#FIND_TRIES = 40         # names tried in a day, so nobody can have this relay
+#FIND_AT_ONCE = 5        # knock on doors of their choosing without end
+#FIND_SEND = 50
+#FIND_NAME = re.compile(r"(?=.{4,253}$)([a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
+## Domains whose hosts belong to whoever rents them, as the panel's SHARED_CDN:
+## a name there is a host the CDN itself answers for.
+#RENTED = ("akamaized.net", "akamaihd.net", "edgesuite.net", "edgekey.net", "llnwd.net",
+#          "cloudfront.net", "fastly.net", "fastly-edge.com", "azureedge.net")
+## "co.uk" and the like: two labels that are nobody's own domain.
+#SECOND_LEVEL = {"co", "com", "net", "org", "edu", "gov", "ac", "or", "ne", "go"}
+#FIND = {"proc": None, "targets": frozenset()}
+#
+#
+#def own_domain(name):
+#    """The domain a name was registered under, near enough."""
+#    parts = name.split(".")
+#    return ".".join(parts[-3:] if len(parts) > 2 and parts[-2] in SECOND_LEVEL else parts[-2:])
+#
+#
+#def covered_by(name, names):
+#    parts = name.split(".")
+#    return any(".".join(parts[i:]) in names for i in range(len(parts)))
+#
+#
+#class Finder:
+#    """Counts, by account, the names that went direct beside a routed one."""
+#
+#    def __init__(self, clock=time.time):
+#        self.clock, self.lock = clock, threading.Lock()
+#        self.who, self.rules, self.routed = {}, {}, set()
+#        self.asked = []             # names the operator wants tried
+#        self.day, self.busy = None, False
+#        self.clear()
+#
+#    def clear(self):
+#        self.last, self.names, self.brought = {}, {}, {}
+#        self.tried, self.sent = {}, {}
+#
+#    def new_day(self):
+#        day = int(self.clock() // 86400)
+#        if day != self.day:
+#            self.day = day
+#            self.clear()
+#
+#    def setup(self, who, rules, routed, asked=()):
+#        """{address: account}; {address: every name some rule of its resolver
+#        is about}; the own domains of the names routed here; the names to try
+#        because the operator said so."""
+#        with self.lock:
+#            self.who, self.rules, self.routed = who, rules, routed
+#            self.asked = list(asked)
+#
+#    def feed(self, ip, name, verdict):
+#        with self.lock:
+#            self.new_day()
+#            uid = self.who.get(ip)
+#            if uid is None:
+#                return
+#            t = self.clock()
+#            if verdict == "via relay":
+#                self.last[uid] = (name, t)
+#                return
+#            # A filtering page, a block, no such name: not for this.
+#            if not verdict.startswith("direct ") or not FIND_NAME.fullmatch(name) \
+#                    or covered_by(name, self.rules.get(ip, ())):
+#                return
+#            e, near = self.names.get(name), self.last.get(uid)
+#            beside = near and t - near[1] <= FIND_NEAR
+#            if e is None:
+#                # What is only browsed is not kept at all, nor does it use up
+#                # its account's share.
+#                if not beside or len(self.names) >= FIND_NAMES \
+#                        or self.brought.get(uid, 0) >= FIND_PER_ACCOUNT:
+#                    return
+#                self.brought[uid] = self.brought.get(uid, 0) + 1
+#                e = self.names[name] = {"near": {}, "beside": 0, "alone": 0}
+#            if beside:
+#                e["beside"] += 1
+#                e["near"][uid] = near[0]
+#            else:
+#                e["alone"] += 1
+#
+#    def kin(self, name):
+#        """Whether a name is a rented CDN host or under a domain routed here.
+#        Only these are tried unasked: whoever runs the DNS of any other name
+#        could be the one asking it, and point the exit at itself - a loop."""
+#        return own_domain(name) in self.routed \
+#            or any(name.endswith("." + d) for d in RENTED)
+#
+#    def ready(self):
+#        """[(name, kin)] that enough accounts asked beside a routed one, kin
+#        and most first. A name asked as much on its own is what people browse,
+#        not what a game needs - unless it is kin."""
+#        out = [(not self.kin(n), -len(e["near"]), n) for n, e in self.names.items()
+#               if len(e["near"]) >= FIND_ACCOUNTS]
+#        return [(n, not stranger) for stranger, _, n in sorted(out)
+#                if not stranger or self.names[n]["beside"] >= 3 * self.names[n]["alone"]]
+#
+#    def to_try(self):
+#        with self.lock:
+#            self.new_day()
+#            asked = [n for n in self.asked if n not in self.tried]
+#            left = max(0, FIND_TRIES - len(self.tried))
+#            return (asked + [n for n, kin in self.ready() if kin and n not in self.tried
+#                             and n not in asked][:left])[:FIND_AT_ONCE]
+#
+#    def result(self, name, verdict, detail):
+#        with self.lock:
+#            self.tried[name] = (verdict, detail)
+#
+#    def report(self):
+#        """[[name, routed name beside it, accounts, verdict, detail], ...]:
+#        what the panel has not been told, or not with this many accounts."""
+#        with self.lock:
+#            self.new_day()
+#            out, seen = [], set()
+#            for name, kin in [(n, True) for n in self.asked] + self.ready():
+#                verdict, detail = self.tried.get(name, ("untried", ""))
+#                if name in seen or (verdict == "untried" and (
+#                        name in self.asked or kin and len(self.tried) < FIND_TRIES)):
+#                    continue            # its turn is coming
+#                seen.add(name)
+#                near = list(self.names[name]["near"].values()) if name in self.names else []
+#                if self.sent.get(name) != (len(near), verdict):
+#                    out.append([name, max(sorted(set(near)), key=near.count) if near else "",
+#                                len(near), verdict, detail])
+#            return out[:FIND_SEND]
+#
+#    def delivered(self, rows):
+#        with self.lock:
+#            for name, _, n, verdict, _ in rows:
+#                self.sent[name] = (n, verdict)
+#
+#
+#FINDER = Finder()
+#
+#
+#def exit_ways():
+#    """Where this relay hands a connection to an exit: a tunnel's end here,
+#    then the exit itself. Not its own 443, which carries the routed names
+#    alone - a name nothing knows never gets through there."""
+#    main = current_exit_ip()
+#    ways = [("127.0.0.1", 18443)] if (CFG or {}).get("TUNNEL") == "backpack" else []
+#    ways += [(main, 443)] if is_ipv4(main) else []
+#    for ip in EXIT_PLAN["order"] or []:
+#        if ip != main and is_ipv4(ip):
+#            ways += [("127.0.0.1", NODE_TUNNELS[ip])] if ip in NODE_TUNNELS else []
+#            ways.append((ip, 443))
+#    return ways
+#
+#
+#def find_verdict(name):
+#    """How a name does from Iran without us, beside how it does through an
+#    exit: (verdict, detail).
+#
+#    open: the same answer from most of its addresses. refused: it is reached
+#    and answers something else - the service turning Iran away. choked: it is
+#    not reached, or something with no certificate for it answers - the line,
+#    which may as well be Iran's filtering. unknown: not to be said, it does
+#    not speak HTTPS through the exit either. This is one datacenter's line
+#    and the first line of one answer: "open" says nothing of a home's line,
+#    or of a file cut off half way."""
+#    where = ask_a(name)[:4]
+#    if not where:
+#        return "unknown", "no address"
+#    through = None
+#    for ip, port in exit_ways():
+#        through = tls_probe(name, ip, port=port)
+#        if through[0] == "ok":
+#            break
+#    if not through or through[0] != "ok":
+#        return "unknown", "exit: %s" % (through[1] if through else "none")
+#
+#    def once():
+#        got = [tls_probe(name, ip) for ip in where]
+#        if sum(g[:2] == through[:2] for g in got) * 2 > len(got):
+#            return "open", through[1]
+#        other = [g[1] for g in got if g[:2] != through[:2]]
+#        reached = sum(g[0] == "ok" for g in got) * 2 > len(got)
+#        return ("refused" if reached else "choked"), "%s, exit: %s" % (
+#            max(sorted(set(other)), key=other.count), through[1])
+#    first = once()
+#    # A line drops the odd handshake; only what fails twice is told.
+#    return first if first[0] == "open" else once()
+#
+#
+#def find_reader(proc):
+#    for line in proc.stdout:
+#        try:
+#            d = json.loads(line)
+#            FINDER.feed(str(d["ip"]), str(d["name"]), str(d["v"]))
+#        except (ValueError, KeyError, TypeError):
+#            continue
+#
+#
+#def try_found():
+#    """Try the names whose turn it is, in a thread of its own."""
+#    names = FINDER.to_try()
+#    if not names or FINDER.busy:
+#        return False
+#    FINDER.busy = True
+#
+#    def run():
+#        try:
+#            for n in names:
+#                FINDER.result(n, *find_verdict(n))
+#        except Exception as e:
+#            log(WARN, "found names not tried: %s" % e)
+#        finally:
+#            FINDER.busy = False
+#    threading.Thread(target=run, daemon=True).start()
+#    return True
+#
+#
+#def ruled_names(paths):
+#    """Every name any rule in these resolver files is about: routed, left
+#    direct on purpose, pinned, forwarded or closed alike."""
+#    names = set()
+#    for path in paths:
+#        for line in (read_text(path) or "").splitlines():
+#            m = RULE_LINE.match(line.strip())
+#            if m:
+#                names.update(n.lower() for n in m.group(2).split("/") if n and n != "#")
+#    return names
+#
+#
+#def confs(directory):
+#    try:
+#        return [os.path.join(directory, f) for f in sorted(os.listdir(directory))
+#                if f.endswith(".conf")]
+#    except OSError:
+#        return []
+#
+#
+#def follow_finder(want, allowed, ports, assignment):
+#    """Start, feed or stop the finder as the panel says. A panel that says
+#    nothing - an older one, or with the switch off - means off: no process,
+#    and nothing kept."""
+#    if not isinstance(want, dict) or want.get("on") is not True or is_single():
+#        if FIND["proc"] or FINDER.who:
+#            keep_watch(FIND, (), find_reader)
+#            FINDER.setup({}, {}, set())
+#            with FINDER.lock:
+#                FINDER.clear()
+#            log(INFO, "looking for unknown game names: off")
+#        return
+#    skip = set(want.get("skip") or [])
+#    who = {a["ip"]: a["uid"] for a in allowed if a.get("uid") and a["uid"] not in skip}
+#    if who and not FINDER.who:
+#        log(INFO, "looking for unknown game names: on")
+#    main, base = ruled_names(confs(DNSMASQ_D)), confs(BASE_DIR)
+#    per = {key: ruled_names(base + [os.path.join(PROFILE_DIR, "%s.conf" % key)])
+#           for key in ports}
+#    routed = {own_domain(n) for n in routed_names(
+#        (DNSMASQ_D, PROFILE_DIR), (CFG or {}).get("SELF_IP") or "", skip=(GATE_CONF,))}
+#    FINDER.setup(who, {ip: per.get(assignment.get(ip), main) for ip in who},
+#                 {d for d in routed if "." in d},
+#                 [n for n in want.get("try") or []
+#                  if isinstance(n, str) and FIND_NAME.fullmatch(n)][:20])
+#    keep_watch(FIND, who, find_reader)
+#    try_found()
 #
 #
 ## ---------------------------------------------------------------- usage
@@ -17827,6 +18325,9 @@ exit 0
 #    qlog = take_qlog()
 #    if qlog:
 #        payload["qlog"] = qlog
+#    found = FINDER.report()
+#    if found:
+#        payload["found"] = found
 #    if logs_due():
 #        payload["logs"] = ""
 #        payload["log_parts"] = log_parts(RELAY_LOG_PARTS)
@@ -17911,6 +18412,7 @@ exit 0
 #                         ips=list(report.get("ips") or []))
 #    except Exception as e:
 #        log(WARN, "DNS report not kept: %s" % e)
+#    FINDER.delivered(found)
 #    # Delivered: the panel has it, so it is not sent again.
 #    if finished and WATCH_DONE["result"] is finished:
 #        WATCH_DONE["result"] = None
@@ -18037,6 +18539,10 @@ exit 0
 #                        idle=idle_profiles(ports, assignment, want))
 #    except Exception as e:
 #        log_exception("routed names for 443 not written: %s" % e)
+#    try:
+#        follow_finder(answer.get("find"), allowed, ports or {}, assignment)
+#    except Exception as e:
+#        log(WARN, "unknown game names not looked for: %s" % e)
 #    try:
 #        write_doh_state(answer.get("doh"), ports or {}, assignment, want)
 #    except Exception as e:
@@ -22639,6 +23145,10 @@ exit 0
 #            # keep_heavy): not there before that panel has started once.
 #            if copy.execute("SELECT 1 FROM sqlite_master WHERE name = 'heavy_names'").fetchone():
 #                copy.execute("DELETE FROM heavy_names")
+#            # Nor the names the finder is only wondering about; what the
+#            # operator decided about one goes with the rest.
+#            if copy.execute("SELECT 1 FROM sqlite_master WHERE name = 'found_names'").fetchone():
+#                copy.execute("DELETE FROM found_names WHERE state = 'new'")
 #            copy.commit()
 #            copy.execute("VACUUM")
 #        finally:
@@ -27389,7 +27899,7 @@ exit 0
 #    return "%d روز پیش" % (secs // 86400)
 #
 #
-#def tls_probe(host, address=None, timeout=6.0):
+#def tls_probe(host, address=None, timeout=6.0, port=443):
 #    """Whether `host` answers HTTPS from here: ["ok", "HTTP 200", ms], or
 #    ["fail", how, ms]. At `address` when given - a relay's own 443, which is
 #    the customer's way through - and otherwise wherever the name resolves.
@@ -27400,7 +27910,7 @@ exit 0
 #    def done(state, detail):
 #        return [state, detail, int((time.monotonic() - t0) * 1000)]
 #    try:
-#        where = address or socket.getaddrinfo(host, 443, socket.AF_INET,
+#        where = address or socket.getaddrinfo(host, port, socket.AF_INET,
 #                                              socket.SOCK_STREAM)[0][4][0]
 #    except (OSError, UnicodeError):
 #        return done("fail", "no address")
@@ -27409,7 +27919,7 @@ exit 0
 #        # and connecting there would only reach this machine or its network.
 #        return done("fail", "local address")
 #    try:
-#        raw = socket.create_connection((where, 443), timeout=timeout)
+#        raw = socket.create_connection((where, port), timeout=timeout)
 #    except socket.timeout:
 #        return done("fail", "timeout")
 #    except ConnectionRefusedError:
