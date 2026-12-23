@@ -259,6 +259,7 @@
           "key": "download",
           "label": "دانلود بازی",
           "domains": [
+            "cod-assets.cdn.callofduty.com",
             "cdn.blizzard.com",
             "dist.blizzard.com",
             "edge.blizzard.com",

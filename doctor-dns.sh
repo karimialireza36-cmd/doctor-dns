@@ -8658,12 +8658,15 @@ exit 0
 #
 #
 ## The general names a download host may turn up under. Call of Duty's CDN is
-## not here on purpose: sent direct, its textures do not arrive.
+## not here: its one texture host is named in the catalogue (blizzard/download),
+## and nothing else under callofduty.com is to be learned from its traffic.
 #CONSOLE_FAMILIES = {"playstation.net": "playstation", "playstation.com": "playstation",
 #                    "xboxlive.com": "xbox", "gamepass.com": "xbox",
 #                    # On 443 only; the exit does not forward these on 80.
 #                    "xbox.com": "xbox", "xboxservices.com": "xbox",
 #                    "mp.microsoft.com": "xbox"}
+## Counted for --downloads like a console's hosts, but never learned.
+#COUNTED_ONLY = {"cod-assets.cdn.callofduty.com"}
 ## A name with one of these in it signs people in, sells or licenses. Direct,
 ## it fails on some operators' lines, so no amount of traffic makes it a download.
 #NOT_DOWNLOAD = {"auth", "xsts", "sts", "login", "signin", "account", "accounts", "oauth",
@@ -8725,7 +8728,8 @@ exit 0
 #    day = usage_buckets()["1d"]
 #    for name, n in list(counts.items())[:500]:
 #        if not isinstance(name, str) or type(n) is not int or n <= 0 \
-#                or not CONSOLE_NAME.fullmatch(name) or not console_family(name):
+#                or not CONSOLE_NAME.fullmatch(name) \
+#                or not (console_family(name) or name in COUNTED_ONLY):
 #            continue
 #        store.run("INSERT INTO console_bytes (name, day, bytes) VALUES (?, ?, ?)"
 #                  " ON CONFLICT(name, day) DO UPDATE SET bytes = bytes + excluded.bytes",
@@ -39043,6 +39047,7 @@ exit 0
 #          "key": "download",
 #          "label": "دانلود بازی",
 #          "domains": [
+#            "cod-assets.cdn.callofduty.com",
 #            "cdn.blizzard.com",
 #            "dist.blizzard.com",
 #            "edge.blizzard.com",

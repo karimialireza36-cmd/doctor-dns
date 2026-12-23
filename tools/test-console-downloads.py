@@ -150,9 +150,22 @@ check("  the catalogue itself is not written into",
 _ = store.run("UPDATE console_bytes SET day = '2020-01-01'")
 check("  it stays after the day is over", longest(rules(game), NEW) == "direct")
 
+print("Call of Duty's textures: direct without downloads, counted, never learned")
+COD = "cod-assets.cdn.callofduty.com"
+check("direct in the game plan", longest(rules(game), COD) == "direct")
+check("  on the relay in the full plan", longest(rules(full), COD) == "relay")
+check("  and callofduty.com itself stays on the relay",
+      longest(rules(game), "callofduty.com") == "relay")
+panel.record_console(store, {COD: panel.LEARN_BYTES * 3}, CATALOGUE)
+check("what the exits carried of it is counted", store.one(
+    "SELECT SUM(bytes) AS n FROM console_bytes WHERE name = ?", (COD,))["n"]
+    == panel.LEARN_BYTES * 3)
+check("  but it is no learned host", store.one(
+    "SELECT 1 FROM console_hosts WHERE name = ?", (COD,)) is None)
+
 print("what must never be learned")
 BIG = panel.LEARN_BYTES * 3
-bad = {"cod-assets.cdn.callofduty.com": BIG,      # direct is what broke the skins
+bad = {"cod-assets.cdn.callofduty.com": BIG,      # named in the catalogue, never learned
        "vulcan.dl.playstation.net": BIG,          # routed by name in the catalogue
        "gs3.ww.prod.dl.playstation.net": BIG,     # a download already
        "playstation.net": BIG, "xboxlive.com": BIG, "xsts.auth.xboxlive.com.evil.com": BIG,
