@@ -423,7 +423,7 @@ else:
     block = (block.replace("listen 80;", "listen 127.0.0.1:%d;" % front)
              .replace("        listen [::]:80;\n", "")
              .replace("        include /etc/nginx/smartdns-relays.conf;\n", "")
-             .replace("proxy_pass http://$http_host$request_uri;",
+             .replace("proxy_pass http://$host:80$request_uri;",
                       "proxy_pass http://127.0.0.1:%d$request_uri;" % cdn)
              .replace(":%d," % panel.CONSOLE_PORT, ":%d," % box.port))
     os.makedirs(os.path.join(tmp, "www"))
