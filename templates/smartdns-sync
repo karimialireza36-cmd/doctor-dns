@@ -42,6 +42,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -1125,27 +1126,36 @@ def apply_redirects(ports, assignment, names=None):
     """Point each address at its profile's resolver, with one nftables set per
     profile and a redirect rule per set."""
     global LAST_ASSIGNMENT
-    if nft("list", "table", "ip", NAT_TABLE).returncode != 0:
-        nft("add", "table", "ip", NAT_TABLE)
-    nft("add", "chain", "ip", NAT_TABLE, "pre",
-        "{ type nat hook prerouting priority dstnat ; policy accept ; }")
     # Rebuilt from scratch each time rather than diffed: the whole chain is a
     # handful of rules, and a rule left behind here would send a customer to
-    # the wrong resolver silently.
-    nft("flush", "chain", "ip", NAT_TABLE, "pre")
-
+    # the wrong resolver silently. But in one transaction (`nft -f`), which the
+    # kernel takes whole or not at all: emptied and filled a call at a time,
+    # every sync left a moment in which a question fell through to the main
+    # resolver, which routes everything - and conntrack kept it there.
+    chain = "ip %s pre" % NAT_TABLE
+    lines = ["add table ip %s" % NAT_TABLE,
+             "add chain %s { type nat hook prerouting priority dstnat ; policy accept ; }" % chain,
+             "flush chain %s" % chain]
     for key, port in sorted(ports.items()):
         setname = "prof_%s" % key
-        nft("add", "set", "ip", NAT_TABLE, setname, "{ type ipv4_addr ; }")
-        nft("flush", "set", "ip", NAT_TABLE, setname)
-        members = [ip for ip, prof in assignment.items() if prof == key]
+        at = "ip %s %s" % (NAT_TABLE, setname)
+        lines += ["add set %s { type ipv4_addr ; }" % at, "flush set %s" % at]
+        # One thing nft cannot read would cost everybody the whole change.
+        members = [ip for ip, prof in assignment.items() if prof == key and is_ipv4(ip)]
         if members:
-            nft("add", "element", "ip", NAT_TABLE, setname,
-                "{ %s }" % ", ".join(members))
-            nft("add", "rule", "ip", NAT_TABLE, "pre",
-                "ip saddr @%s udp dport 53 redirect to :%d" % (setname, port))
-            nft("add", "rule", "ip", NAT_TABLE, "pre",
-                "ip saddr @%s tcp dport 53 redirect to :%d" % (setname, port))
+            lines.append("add element %s { %s }" % (at, ", ".join(members)))
+            lines += ["add rule %s ip saddr @%s %s dport 53 redirect to :%d"
+                      % (chain, setname, proto, port) for proto in ("udp", "tcp")]
+    with tempfile.NamedTemporaryFile("w", suffix=".nft") as fh:
+        fh.write("\n".join(lines) + "\n")
+        fh.flush()
+        r = nft("-f", fh.name)
+    if r.returncode != 0:
+        # Not raised: the caller would take it for no template having a
+        # resolver, and DoH and the names on 443 follow from that.
+        log(ERROR, "nft refused the templates' redirects, the ones in place stay: %s"
+            % (r.stderr or "").strip()[:300])
+        return
 
     # Sets no rule points at any more - a template that lost its last customer.
     # Harmless left behind, but misleading: they go on listing addresses that
