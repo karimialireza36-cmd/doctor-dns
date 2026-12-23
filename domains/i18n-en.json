@@ -376,6 +376,8 @@
 "این PNG خراب است": "this PNG is damaged",
 "این آدرس معتبر نیست": "This address is not valid",
 "این آی‌پی به حساب دیگری ثبت شده است": "This IP is registered to another account",
+"این آدرسِ یکی از کانفیگ‌های شماست، نه آی‌پی اینترنت شما": "This is the address of one of your own configs, not your internet IP",
+"حساب پیدا نشد": "Account not found",
 "این آی‌پی خود همین سرور است": "This IP is this server itself",
 "این آی‌پی درست نیست — چهار عدد با نقطه، مثل 5.123.45.67": "This IP is not valid — four numbers with dots, like 5.123.45.67",
 "این آی‌پی روی این حساب نیست": "This IP is not on this account",

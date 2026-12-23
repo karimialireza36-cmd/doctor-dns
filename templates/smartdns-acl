@@ -275,7 +275,8 @@ enforce)
             case "$ans" in y|Y|yes) ;; *) echo "cancelled"; exit 1 ;; esac
         fi
         mkdir -p /etc/nftables.d
-        cat > "$ENFORCE" <<'RULES'
+        new="$ENFORCE.new"
+        cat > "$new" <<'RULES'
 # Access control, switched on by `smartdns-acl enforce on`.
 # Delete this file, or run `smartdns-acl enforce off`, to open the relay again.
 # There is deliberately no rule for SSH: getting the allowlist wrong must never
@@ -296,8 +297,18 @@ add rule inet smartdns gate ip saddr != @allowed tcp dport { 53, 80, 443, 853, 1
 # redirected there from 53 is in @allowed and is not affected. (issue #26)
 add rule inet smartdns gate ip saddr != @allowed meta l4proto { tcp, udp } th dport 5300-5999 drop
 RULES
-        nft flush chain $TABLE gate
-        nft -f "$ENFORCE" || { rm -f "$ENFORCE"; die "nft refused the rules; nothing changed"; }
+        # Emptying the chain and filling it again go to nft as one file, which
+        # it applies as one transaction: both or neither. Flushed first by a
+        # separate command, a refused file left the chain empty - the relay
+        # open to everyone - while this said that nothing had changed.
+        live="$(mktemp)"
+        { printf 'flush chain %s gate\n' "$TABLE"; cat "$new"; } > "$live"
+        if ! nft -f "$live"; then
+            rm -f "$live" "$new"
+            die "nft refused the rules; nothing changed"
+        fi
+        rm -f "$live"
+        mv -f "$new" "$ENFORCE"
         if [ "$count" -eq 0 ]; then
             printf '%senforcing%s - nobody may use this relay yet.\n' "$G" "$N"
             printf 'Addresses are let in as customers register them.\n'

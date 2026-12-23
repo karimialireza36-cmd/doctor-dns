@@ -4435,7 +4435,8 @@ exit 0
 #            case "$ans" in y|Y|yes) ;; *) echo "cancelled"; exit 1 ;; esac
 #        fi
 #        mkdir -p /etc/nftables.d
-#        cat > "$ENFORCE" <<'RULES'
+#        new="$ENFORCE.new"
+#        cat > "$new" <<'RULES'
 ## Access control, switched on by `smartdns-acl enforce on`.
 ## Delete this file, or run `smartdns-acl enforce off`, to open the relay again.
 ## There is deliberately no rule for SSH: getting the allowlist wrong must never
@@ -4456,8 +4457,18 @@ exit 0
 ## redirected there from 53 is in @allowed and is not affected. (issue #26)
 #add rule inet smartdns gate ip saddr != @allowed meta l4proto { tcp, udp } th dport 5300-5999 drop
 #RULES
-#        nft flush chain $TABLE gate
-#        nft -f "$ENFORCE" || { rm -f "$ENFORCE"; die "nft refused the rules; nothing changed"; }
+#        # Emptying the chain and filling it again go to nft as one file, which
+#        # it applies as one transaction: both or neither. Flushed first by a
+#        # separate command, a refused file left the chain empty - the relay
+#        # open to everyone - while this said that nothing had changed.
+#        live="$(mktemp)"
+#        { printf 'flush chain %s gate\n' "$TABLE"; cat "$new"; } > "$live"
+#        if ! nft -f "$live"; then
+#            rm -f "$live" "$new"
+#            die "nft refused the rules; nothing changed"
+#        fi
+#        rm -f "$live"
+#        mv -f "$new" "$ENFORCE"
 #        if [ "$count" -eq 0 ]; then
 #            printf '%senforcing%s - nobody may use this relay yet.\n' "$G" "$N"
 #            printf 'Addresses are let in as customers register them.\n'
@@ -7746,38 +7757,69 @@ exit 0
 #def register_ip(store, user_id, ip, limited=False):
 #    """Put an address on an account - the web panel's button and the API's
 #    call both land here. `limited`: the customer themselves, held to the
-#    admin's number of new addresses a day; the admin is not."""
-#    owner = store.one("SELECT user_id FROM ips WHERE ip = ?", (ip,))
-#    if owner and owner["user_id"] != user_id:
-#        return refused("ip_taken", "این آی‌پی به حساب دیگری ثبت شده است")
-#    user = store.one("SELECT * FROM users WHERE id = ?", (user_id,))
-#    existing = store.user_ips(user_id)
-#    new = not any(r["ip"] == ip for r in existing)
-#    limit = ip_change_limit(store) if limited and new else None
-#    if limit:
-#        since = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds")
-#        rows = store.q("SELECT at FROM ip_log WHERE user_id = ? AND at > ? ORDER BY at",
-#                       (user_id, since))
-#        if len(rows) >= limit:
-#            free = parse_ts(rows[len(rows) - limit]["at"]) + timedelta(days=1)
-#            hours = max(1, int((free - datetime.now(timezone.utc)).total_seconds() // 3600) + 1)
-#            return refused("ip_changes", "در ۲۴ ساعت گذشته %d بار آی‌پی تازه ثبت کرده‌اید و "
-#                           "به سقف رسیده‌اید؛ حدود %d ساعت دیگر دوباره امتحان کنید"
-#                           % (limit, hours))
-#    if new:
-#        store.run("INSERT INTO ip_log (user_id, ip, at) VALUES (?, ?, ?)", (user_id, ip, now()))
-#        store.run("DELETE FROM ip_log WHERE at < ?", ((datetime.now(timezone.utc)
-#                  - timedelta(days=7)).isoformat(timespec="seconds"),))
-#    # One active address per account, with as many changes as they like.
-#    # Replacing rather than adding is what makes that true. A device has its
-#    # WireGuard config besides its address, so configs are neither counted
-#    # here nor what gets replaced.
-#    if existing and len(existing) >= user["max_ips"]:
-#        for old in existing[: len(existing) - user["max_ips"] + 1]:
-#            if old["ip"] != ip:
-#                store.run("DELETE FROM ips WHERE id = ?", (old["id"],))
-#    store.run("INSERT OR REPLACE INTO ips (user_id, ip, added_at) VALUES (?, ?, ?)",
-#              (user_id, ip, now()))
+#    admin's number of new addresses a day; the admin is not.
+#
+#    All of it is one transaction under the lock, taken with BEGIN IMMEDIATE so
+#    the admin panel's process waits too. It used to be several: two customers
+#    registering one address at once both passed the "is it someone else's"
+#    check, and the second one's INSERT OR REPLACE then deleted the first one's
+#    row and took the address. A WireGuard or OpenVPN config's own address is
+#    never registered as a typed one either - replacing that row turned the
+#    config's address into a device and could push the customer's real one out."""
+#    limit = ip_change_limit(store) if limited else None
+#    stamp = now()
+#    with store.lock:
+#        db = store.db
+#        try:
+#            db.execute("BEGIN IMMEDIATE")
+#            owner = db.execute("SELECT user_id, wg FROM ips WHERE ip = ?", (ip,)).fetchone()
+#            if owner and owner["user_id"] != user_id:
+#                db.rollback()
+#                return refused("ip_taken", "این آی‌پی به حساب دیگری ثبت شده است")
+#            if owner and owner["wg"]:
+#                db.rollback()
+#                return refused("ip_config", "این آدرسِ یکی از کانفیگ‌های شماست، نه آی‌پی اینترنت شما")
+#            user = db.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+#            if user is None:
+#                db.rollback()
+#                return refused("not_found", "حساب پیدا نشد")
+#            existing = db.execute("SELECT * FROM ips WHERE user_id = ? AND wg = 0"
+#                                  " ORDER BY added_at", (user_id,)).fetchall()
+#            new = not any(r["ip"] == ip for r in existing)
+#            if limit and new:
+#                since = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds")
+#                rows = db.execute("SELECT at FROM ip_log WHERE user_id = ? AND at > ? ORDER BY at",
+#                                  (user_id, since)).fetchall()
+#                if len(rows) >= limit:
+#                    db.rollback()
+#                    free = parse_ts(rows[len(rows) - limit]["at"]) + timedelta(days=1)
+#                    hours = max(1, int((free - datetime.now(timezone.utc)).total_seconds() // 3600) + 1)
+#                    return refused("ip_changes", "در ۲۴ ساعت گذشته %d بار آی‌پی تازه ثبت کرده‌اید و "
+#                                   "به سقف رسیده‌اید؛ حدود %d ساعت دیگر دوباره امتحان کنید"
+#                                   % (limit, hours))
+#            if new:
+#                db.execute("INSERT INTO ip_log (user_id, ip, at) VALUES (?, ?, ?)",
+#                           (user_id, ip, stamp))
+#                db.execute("DELETE FROM ip_log WHERE at < ?", ((datetime.now(timezone.utc)
+#                           - timedelta(days=7)).isoformat(timespec="seconds"),))
+#            # One active address per account, with as many changes as they
+#            # like. Replacing rather than adding is what makes that true. A
+#            # device has its WireGuard config besides its address, so configs
+#            # are neither counted here nor what gets replaced.
+#            if existing and len(existing) >= user["max_ips"]:
+#                for old in existing[: len(existing) - user["max_ips"] + 1]:
+#                    if old["ip"] != ip:
+#                        db.execute("DELETE FROM ips WHERE id = ?", (old["id"],))
+#            if new:
+#                db.execute("INSERT INTO ips (user_id, ip, added_at) VALUES (?, ?, ?)",
+#                           (user_id, ip, stamp))
+#            else:
+#                db.execute("UPDATE ips SET added_at = ? WHERE ip = ? AND user_id = ?",
+#                           (stamp, ip, user_id))
+#            db.commit()
+#        except Exception:
+#            db.rollback()
+#            raise
 #    return {"ok": True, "message": "آی‌پی %s ثبت شد" % ip}
 #
 #
@@ -17659,7 +17701,17 @@ exit 0
 #    except Exception as e:
 #        log(WARN, "user names not saved: %s" % e)
 #
-#    names = {a["ip"]: a.get("name", "") for a in answer.get("allowed", [])}
+#    # An answer with no list of addresses is a broken answer, not an empty
+#    # list: read as one, it took every customer off the relay at once - the
+#    # one thing a sync that goes wrong must never do. Stop here instead, with
+#    # the allowlist as it is, and try again next cycle. An empty list ([])
+#    # still means nobody, as it always did.
+#    allowed = answer.get("allowed")
+#    if not isinstance(allowed, list):
+#        raise RuntimeError("the panel's answer has no list of allowed addresses"
+#                           " - the allowlist is left as it is")
+#    allowed = [a for a in allowed if isinstance(a, dict) and a.get("ip")]
+#    names = {a["ip"]: a.get("name") or "" for a in allowed}
 #    want = set(names)
 #    have = {r["ip"] for r in rows}
 #
@@ -17719,7 +17771,7 @@ exit 0
 #        custom = answer.get("extra_domains") or []
 #        changed = apply_custom_domains(custom)
 #        assignment = {a["ip"]: a.get("profile", "")
-#                      for a in answer.get("allowed", []) if a.get("profile")}
+#                      for a in allowed if a.get("profile")}
 #        profiles = dict(answer.get("profiles") or {})
 #        stand_in = default_profile(answer.get("default_rules"), custom)
 #        if stand_in:
@@ -17757,7 +17809,7 @@ exit 0
 #        log_exception("the way back for unregistered addresses not set: %s" % e)
 #
 #    try:
-#        apply_speeds(answer.get("allowed") or [])
+#        apply_speeds(allowed)
 #    except Exception as e:
 #        log_exception("speeds failed: %s" % e)
 #
@@ -43137,6 +43189,8 @@ exit 0
 #"این PNG خراب است": "this PNG is damaged",
 #"این آدرس معتبر نیست": "This address is not valid",
 #"این آی‌پی به حساب دیگری ثبت شده است": "This IP is registered to another account",
+#"این آدرسِ یکی از کانفیگ‌های شماست، نه آی‌پی اینترنت شما": "This is the address of one of your own configs, not your internet IP",
+#"حساب پیدا نشد": "Account not found",
 #"این آی‌پی خود همین سرور است": "This IP is this server itself",
 #"این آی‌پی درست نیست — چهار عدد با نقطه، مثل 5.123.45.67": "This IP is not valid — four numbers with dots, like 5.123.45.67",
 #"این آی‌پی روی این حساب نیست": "This IP is not on this account",

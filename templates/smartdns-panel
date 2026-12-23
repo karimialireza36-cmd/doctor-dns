@@ -2874,38 +2874,69 @@ def create_receipt(store, user, body):
 def register_ip(store, user_id, ip, limited=False):
     """Put an address on an account - the web panel's button and the API's
     call both land here. `limited`: the customer themselves, held to the
-    admin's number of new addresses a day; the admin is not."""
-    owner = store.one("SELECT user_id FROM ips WHERE ip = ?", (ip,))
-    if owner and owner["user_id"] != user_id:
-        return refused("ip_taken", "این آی‌پی به حساب دیگری ثبت شده است")
-    user = store.one("SELECT * FROM users WHERE id = ?", (user_id,))
-    existing = store.user_ips(user_id)
-    new = not any(r["ip"] == ip for r in existing)
-    limit = ip_change_limit(store) if limited and new else None
-    if limit:
-        since = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds")
-        rows = store.q("SELECT at FROM ip_log WHERE user_id = ? AND at > ? ORDER BY at",
-                       (user_id, since))
-        if len(rows) >= limit:
-            free = parse_ts(rows[len(rows) - limit]["at"]) + timedelta(days=1)
-            hours = max(1, int((free - datetime.now(timezone.utc)).total_seconds() // 3600) + 1)
-            return refused("ip_changes", "در ۲۴ ساعت گذشته %d بار آی‌پی تازه ثبت کرده‌اید و "
-                           "به سقف رسیده‌اید؛ حدود %d ساعت دیگر دوباره امتحان کنید"
-                           % (limit, hours))
-    if new:
-        store.run("INSERT INTO ip_log (user_id, ip, at) VALUES (?, ?, ?)", (user_id, ip, now()))
-        store.run("DELETE FROM ip_log WHERE at < ?", ((datetime.now(timezone.utc)
-                  - timedelta(days=7)).isoformat(timespec="seconds"),))
-    # One active address per account, with as many changes as they like.
-    # Replacing rather than adding is what makes that true. A device has its
-    # WireGuard config besides its address, so configs are neither counted
-    # here nor what gets replaced.
-    if existing and len(existing) >= user["max_ips"]:
-        for old in existing[: len(existing) - user["max_ips"] + 1]:
-            if old["ip"] != ip:
-                store.run("DELETE FROM ips WHERE id = ?", (old["id"],))
-    store.run("INSERT OR REPLACE INTO ips (user_id, ip, added_at) VALUES (?, ?, ?)",
-              (user_id, ip, now()))
+    admin's number of new addresses a day; the admin is not.
+
+    All of it is one transaction under the lock, taken with BEGIN IMMEDIATE so
+    the admin panel's process waits too. It used to be several: two customers
+    registering one address at once both passed the "is it someone else's"
+    check, and the second one's INSERT OR REPLACE then deleted the first one's
+    row and took the address. A WireGuard or OpenVPN config's own address is
+    never registered as a typed one either - replacing that row turned the
+    config's address into a device and could push the customer's real one out."""
+    limit = ip_change_limit(store) if limited else None
+    stamp = now()
+    with store.lock:
+        db = store.db
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            owner = db.execute("SELECT user_id, wg FROM ips WHERE ip = ?", (ip,)).fetchone()
+            if owner and owner["user_id"] != user_id:
+                db.rollback()
+                return refused("ip_taken", "این آی‌پی به حساب دیگری ثبت شده است")
+            if owner and owner["wg"]:
+                db.rollback()
+                return refused("ip_config", "این آدرسِ یکی از کانفیگ‌های شماست، نه آی‌پی اینترنت شما")
+            user = db.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+            if user is None:
+                db.rollback()
+                return refused("not_found", "حساب پیدا نشد")
+            existing = db.execute("SELECT * FROM ips WHERE user_id = ? AND wg = 0"
+                                  " ORDER BY added_at", (user_id,)).fetchall()
+            new = not any(r["ip"] == ip for r in existing)
+            if limit and new:
+                since = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds")
+                rows = db.execute("SELECT at FROM ip_log WHERE user_id = ? AND at > ? ORDER BY at",
+                                  (user_id, since)).fetchall()
+                if len(rows) >= limit:
+                    db.rollback()
+                    free = parse_ts(rows[len(rows) - limit]["at"]) + timedelta(days=1)
+                    hours = max(1, int((free - datetime.now(timezone.utc)).total_seconds() // 3600) + 1)
+                    return refused("ip_changes", "در ۲۴ ساعت گذشته %d بار آی‌پی تازه ثبت کرده‌اید و "
+                                   "به سقف رسیده‌اید؛ حدود %d ساعت دیگر دوباره امتحان کنید"
+                                   % (limit, hours))
+            if new:
+                db.execute("INSERT INTO ip_log (user_id, ip, at) VALUES (?, ?, ?)",
+                           (user_id, ip, stamp))
+                db.execute("DELETE FROM ip_log WHERE at < ?", ((datetime.now(timezone.utc)
+                           - timedelta(days=7)).isoformat(timespec="seconds"),))
+            # One active address per account, with as many changes as they
+            # like. Replacing rather than adding is what makes that true. A
+            # device has its WireGuard config besides its address, so configs
+            # are neither counted here nor what gets replaced.
+            if existing and len(existing) >= user["max_ips"]:
+                for old in existing[: len(existing) - user["max_ips"] + 1]:
+                    if old["ip"] != ip:
+                        db.execute("DELETE FROM ips WHERE id = ?", (old["id"],))
+            if new:
+                db.execute("INSERT INTO ips (user_id, ip, added_at) VALUES (?, ?, ?)",
+                           (user_id, ip, stamp))
+            else:
+                db.execute("UPDATE ips SET added_at = ? WHERE ip = ? AND user_id = ?",
+                           (stamp, ip, user_id))
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
     return {"ok": True, "message": "آی‌پی %s ثبت شد" % ip}
 
 
