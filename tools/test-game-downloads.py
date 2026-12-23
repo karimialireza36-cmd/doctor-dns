@@ -121,6 +121,7 @@ def state(name):
 
 def fresh():
     store.run("DELETE FROM console_hosts")
+    store.run("DELETE FROM heavy_names")        # a cleared count goes on from these
     panel.TLS_SEEN.clear()
 
 
@@ -239,7 +240,6 @@ def heavy(uid):
 print("what a heavy day was made of")
 fresh()
 store.run("DELETE FROM usage_service")
-store.run("DELETE FROM heavy_names")
 check("the limit is the guardian's", panel.HEAVY_BYTES == 3 * GB)
 used(gamer, {EPIC: 2 * GB, "small.epicgames.com": 5, "accounts.epicgames.com": GB // 2})
 check("under the day's limit nothing is kept", heavy(gamer) == [], heavy(gamer))
@@ -307,7 +307,8 @@ ts = [threading.Thread(target=many, args=(gamer, k)) for k in range(2)]
 [t.join() for t in ts]
 day = panel.usage_buckets()["1d"]
 check("neither fails, nothing is lost", not errs
-      and panel.TLS_SEEN[(day, gamer, EPIC)] == 60 * (BIG // 40), errs)
+      and panel.TLS_SEEN[(day, gamer, EPIC)] == 60 * (BIG // 40),
+      (errs, panel.TLS_SEEN.get((day, gamer, EPIC)), 60 * (BIG // 40)))
 
 print("dnsmasq")
 if not shutil.which("dnsmasq"):

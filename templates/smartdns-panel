@@ -431,6 +431,18 @@ CREATE TABLE IF NOT EXISTS console_hosts (
     -- us; blocked: it does not (asked again a day later).
     state   TEXT NOT NULL DEFAULT 'on'
 );
+-- What a heavy day was made of, for the operator's alert (lab branch): the
+-- three biggest names of a customer whose template has no downloads and who
+-- went past HEAVY_BYTES today. The one place a name is kept beside a customer,
+-- so nobody else is in it, and it is emptied when the day is over.
+CREATE TABLE IF NOT EXISTS heavy_names (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    day     TEXT NOT NULL,
+    name    TEXT NOT NULL,
+    bytes   INTEGER NOT NULL,
+    state   TEXT NOT NULL,
+    PRIMARY KEY (user_id, day, name)
+);
 
 -- Online stats (lab branch, karimialireza36-cmd/doctor-dns), for the
 -- operator's key only. How each customer's connections to a service ended,
@@ -1673,7 +1685,7 @@ class Store:
         different route, and apply_custom_domains writes them per profile.
         """
         catalogue = with_learned(self, catalogue)
-        routed = self.template_groups(template_id)
+        routed = with_learned_ticks(self.template_groups(template_id), catalogue)
         off = self.template_domains_off(template_id)
         is_default = bool(self.one(
             "SELECT is_default FROM templates WHERE id = ?",
@@ -1712,7 +1724,7 @@ class Store:
         if row and row["is_default"]:
             return sorted({d for svc in catalogue for grp in svc["groups"]
                            if grp.get("opt_in") for d in grp["domains"]})
-        routed = self.template_groups(template_id)
+        routed = with_learned_ticks(self.template_groups(template_id), catalogue)
         off = self.template_domains_off(template_id)
         out = []
         for svc in catalogue:
@@ -1882,6 +1894,7 @@ class Store:
             self.db.execute("VACUUM INTO ?", (path,))
         copy = sqlite3.connect(path)
         copy.execute("DELETE FROM metrics")
+        copy.execute("DELETE FROM heavy_names")
         copy.commit()
         copy.execute("VACUUM")
         copy.close()
@@ -3725,7 +3738,8 @@ def service_of(name, index):
 
 def record_services(store, rows, catalogue):
     """What a relay's customers' connections asked for, since the last sync:
-    {ip: {name: bytes}}. Turned into services here; the names go no further."""
+    {ip: {name: bytes}}. Turned into services here; the names go no further,
+    but for a heavy day's three (keep_heavy)."""
     if not isinstance(rows, dict) or not rows:
         return
     index = service_index(catalogue)
@@ -3737,6 +3751,7 @@ def record_services(store, rows, catalogue):
         if not owner:
             continue
         per = {}
+        looked_at = without_downloads(store, owner["user_id"])
         for name, n in names.items():
             try:
                 n = int(n)
@@ -3745,7 +3760,11 @@ def record_services(store, rows, catalogue):
             if n > 0:
                 key = service_of(str(name), index)
                 per[key] = per.get(key, 0) + n
-                note_tls(store, owner["user_id"], str(name), n, day, catalogue)
+                if looked_at:
+                    note_tls(store, owner["user_id"], str(name), n, day, catalogue)
+        if looked_at:
+            # Before the usage: whoever sees the day pass the limit finds these.
+            keep_heavy(store, owner["user_id"], day, sum(per.values()), catalogue)
         for key, n in per.items():
             store.run("INSERT INTO usage_service (user_id, day, service, bytes)"
                       " VALUES (?, ?, ?, ?) ON CONFLICT(user_id, day, service)"
@@ -3762,6 +3781,10 @@ def record_services(store, rows, catalogue):
 # by host, and one that carries a download's worth in a day becomes one of its
 # console's download hosts: direct where downloads are not ticked, routed as
 # before where they are.
+#
+# Any other game's download comes on 443, where the relay sees the name and
+# whose it is. There one customer's download makes a candidate, a relay tries
+# it from Iran, and only then does it go direct (note_tls, note_direct).
 CONSOLE_PORT = 18514
 CONSOLE_LINE = re.compile(r"console: ([a-z0-9.-]{4,253}) (\d{1,15})\s*$")
 
@@ -3835,6 +3858,27 @@ NOT_DOWNLOAD = {"auth", "xsts", "sts", "login", "signin", "account", "accounts",
 # and lists the consoles also fetch on 80 are far under it.
 LEARN_BYTES = 500 * MB
 LEARN_PER_DAY = 5
+# The same for the other games, whose hosts have no list of general names to
+# keep to: more kinds of host that are no download, by the parts of the name
+# in front of the game's own domain, a number at their end aside...
+NOT_GAME_DOWNLOAD = NOT_DOWNLOAD | {
+    "www", "service", "services", "gateway", "gw", "backend", "server", "rpc", "graphql",
+    "lobby", "match", "matchmaking", "realtime", "ws", "wss", "websocket", "party", "friends",
+    "chat", "xmpp", "voice", "datarouter", "datastorage", "telemetry", "events", "metrics",
+    "analytics", "id", "sso", "passport", "secure", "shop", "cart", "checkout", "billing",
+    "pay", "wallet", "entitlement", "entitlements", "catalog", "config", "consent", "drm",
+    "support"}
+# ...and by what is written into one, as in eaaccounts.akamaized.net.
+SIGN_IN_WORDS = ("account", "login", "signin", "auth", "licens", "payment")
+# Domains whose hosts belong to whoever rents them. A name the catalogue has
+# there is one host, so it may be learned itself; ea.com may not - a rule for
+# it would take all of EA with it. And a host under one that is there whole
+# (edgesuite.net) says nothing of whose it is.
+SHARED_CDN = {"akamaized.net", "akamaihd.net", "edgesuite.net", "edgekey.net", "llnwd.net",
+              "cloudfront.net", "fastly.net", "fastly-edge.com", "azureedge.net"}
+# Routed on purpose though they carry a lot: these answer 403 to Iran, and
+# an anti-cheat that does not load is a game that does not start.
+NEVER_LEARNED = {("blizzard", "cod-https"), ("anticheat", "main")}
 CONSOLE_NAME = re.compile(r"(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
 
 
@@ -3845,29 +3889,109 @@ def console_family(name):
     return None
 
 
+def covering(name, catalogue):
+    """What the catalogue says of a name: (service, group, its longest name
+    that covers this one), or None."""
+    owner = {d: (svc, g, d) for svc in catalogue for g in svc["groups"] for d in g["domains"]}
+    parts = name.split(".")
+    for i in range(len(parts) - 1):
+        if ".".join(parts[i:]) in owner:
+            return owner[".".join(parts[i:])]
+    return None
+
+
+def game_host(name, catalogue):
+    """(service, group) keys of the game a single host belongs to, or None:
+    the catalogue does not route it as a game, it is a download there already,
+    or it is not one host but a whole domain."""
+    hit = covering(name, catalogue) if CONSOLE_NAME.fullmatch(name) else None
+    if not hit or console_family(name):
+        return None
+    svc, grp, by = hit
+    if grp.get("section", svc.get("section")) != "games" or grp.get("opt_in") \
+            or grp.get("locked") or (svc["key"], grp["key"]) in NEVER_LEARNED:
+        return None
+    rented = name.partition(".")[2] in SHARED_CDN
+    if by in SHARED_CDN or (name == by and not (rented and grp["key"] in ("main", "online"))):
+        return None
+    return svc["key"], grp["key"]
+
+
+def not_a_download(name, catalogue):
+    """Whether a game's host is by its name one that signs in, sells, or
+    carries the play itself."""
+    if console_family(name):
+        return bool(NOT_DOWNLOAD & set(re.split(r"[.-]", name)))
+    hit = covering(name, catalogue)
+    own = name[:-len(hit[2])] if hit and hit[2] != name else name.partition(".")[0]
+    return any(p.rstrip("0123456789") in NOT_GAME_DOWNLOAD for p in re.split(r"[.-]", own)) \
+        or any(w in own for w in SIGN_IN_WORDS)
+
+
 def with_learned(store, catalogue):
-    """The catalogue with the learned hosts in their consoles' download
-    groups. A copy where it differs: the catalogue itself is never written."""
+    """The catalogue with the learned hosts in their services' download
+    groups. A copy where it differs: the catalogue itself is never written.
+
+    A name that stood in another group of its service leaves it: routed there
+    and direct here is a tie, and dnsmasq settles a tie by routing. A service
+    with no download group gets one per group a host was learned under; which
+    templates route that is with_learned_ticks' to say."""
     if store.setting("learn_downloads") == "0":
         return catalogue
+    games = store.setting("learn_games") != "0"
     more = {}
     for r in store.q("SELECT name, service FROM console_hosts WHERE state = 'on'"):
-        more.setdefault(r["service"], []).append(r["name"])
-    if not more:
-        return catalogue
-    return [svc if svc["key"] not in more else dict(svc, groups=[
-        g if g["key"] != "download" else dict(g, domains=sorted(
-            set(g["domains"]) | set(more[svc["key"]])))
-        for g in svc["groups"]]) for svc in catalogue]
+        if console_family(r["name"]):
+            more.setdefault(r["service"], {})[r["name"]] = "online"
+        elif games:
+            at = game_host(r["name"], catalogue)
+            if at:
+                more.setdefault(at[0], {})[r["name"]] = at[1]
+    out = []
+    for svc in catalogue:
+        new = more.get(svc["key"])
+        if new:
+            moved = {n for n in new if not console_family(n)}
+            groups = [dict(g, domains=[d for d in g["domains"] if d not in moved])
+                      if g["key"] != "download" else
+                      dict(g, domains=sorted(set(g["domains"]) | set(new)))
+                      for g in svc["groups"]]
+            if not any(g["key"] == "download" for g in groups):
+                groups += [{"key": LEARNED + under, "section": "downloads",
+                            "domains": sorted(n for n in new if new[n] == under)}
+                           for under in sorted(set(new.values()))]
+            svc = dict(svc, groups=groups)
+        out.append(svc)
+    return out if more else catalogue
+
+
+LEARNED = "learned:"
+
+
+def with_learned_ticks(ticked, catalogue):
+    """A template's ticks, and the groups with_learned made: nobody can tick
+    those, so one is routed where the group its hosts came from is and the
+    template routes downloads at all."""
+    if not any(group == "download" for _, group in ticked):
+        return ticked
+    return ticked | {(svc["key"], g["key"]) for svc in catalogue for g in svc["groups"]
+                     if g["key"].startswith(LEARNED)
+                     and (svc["key"], g["key"][len(LEARNED):]) in ticked}
 
 
 def learnable(store, name, catalogue):
     """Whether a rule for this very name is missing: it is under a console's
-    general name, not under a download, a bypass, a name routed on purpose
-    (longer than the general one), or a domain the operator added."""
-    if NOT_DOWNLOAD & set(re.split(r"[.-]", name)):
+    general name or is a game's host (game_host), not under a download, a
+    bypass, a name routed on purpose (longer than the general one), or a
+    domain the operator added."""
+    if not_a_download(name, catalogue):
         return False
     own = {r["domain"] for r in store.q("SELECT domain FROM custom_domains")}
+    if not console_family(name):
+        parts = name.split(".")
+        return store.setting("learn_games") != "0" \
+            and not own & {".".join(parts[i:]) for i in range(len(parts))} \
+            and game_host(name, catalogue) is not None
     groups = {d: g["key"] for svc in catalogue for g in svc["groups"] for d in g["domains"]}
     parts = name.split(".")
     for i in range(len(parts) - 1):
@@ -3902,19 +4026,20 @@ def record_console(store, counts, catalogue):
             learn(store, r["name"], "on", "carried %d MB on port 80 today" % (r["bytes"] // MB))
 
 
-def learn(store, name, state, why):
+def learn(store, name, state, why, service=None):
     """Keep a host as `state`, unless too many were in one day already."""
     since = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds")
     known = store.one("SELECT state FROM console_hosts WHERE name = ?", (name,))
     today = store.one("SELECT COUNT(*) AS n FROM console_hosts WHERE at >= ?", (since,))["n"]
     if not known and today >= LEARN_PER_DAY:
-        log(WARN, "console download host %s not learned: %d today already" % (name, today))
+        log(WARN, "download host %s not learned: %d today already" % (name, today))
         return
     store.run("INSERT INTO console_hosts (name, service, at, state) VALUES (?, ?, ?, ?)"
               " ON CONFLICT(name) DO UPDATE SET state = excluded.state, at = excluded.at",
-              (name, console_family(name), now(), state))
+              (name, console_family(name) or service or "", now(), state))
     text = "%s %s: %s" % (name, why, {
-        "on": "now one of the console's download hosts",
+        "on": "now one of the %s download hosts" % (
+            "console's" if console_family(name) else "game's"),
         "check": "the relays are asked whether it opens without us",
         "blocked": "stays on the relay"}[state])
     log(INFO, text)
@@ -3924,24 +4049,100 @@ def learn(store, name, state, why):
 
 # On 443 the relays see the name. One customer's bytes, not everybody's: a
 # name all customers use a little adds up to as much and is no download. In
-# memory: who downloaded from where is nobody's business to keep.
+# memory: who downloaded from where is nobody's business to keep - only the
+# customers whose template has no downloads are counted, and only a heavy
+# day's biggest are written down (keep_heavy).
 TLS_SEEN = {}
+TLS_SEEN_MAX = 20000
+TLS_LOCK = threading.Lock()
+# A day no play alone comes to; the operator's guardian warns at the same.
+HEAVY_BYTES = 3 * GB
+HEAVY_NAMES = 3
+
+
+def without_downloads(store, user_id):
+    """Whether this customer's template routes games but no downloads: what
+    one carries is a mistake there, and what the others download is theirs."""
+    return store.one(
+        "SELECT 1 FROM users u JOIN templates t ON t.id = u.template_id"
+        " WHERE u.id = ? AND t.is_default = 0 AND NOT EXISTS (SELECT 1 FROM"
+        " template_services g WHERE g.template_id = t.id AND g.group_key = 'download')",
+        (user_id,)) is not None
 
 
 def note_tls(store, user_id, name, n, day, catalogue):
-    name = name.lower().rstrip(".")
-    if not console_family(name) or store.setting("learn_downloads") == "0":
+    if store.setting("learn_downloads") == "0":
         return
-    if len(TLS_SEEN) > 20000 or any(k[0] != day for k in list(TLS_SEEN)[:1]):
-        TLS_SEEN.clear()
+    name = name.lower().rstrip(".")
+    # The rest is whatever somebody wrote in a handshake.
+    if name not in PORT_SERVICES and not CONSOLE_NAME.fullmatch(name):
+        name = "-"
     key = (day, user_id, name)
-    TLS_SEEN[key] = TLS_SEEN.get(key, 0) + n
-    if TLS_SEEN[key] < LEARN_BYTES or not CONSOLE_NAME.fullmatch(name) \
+    with TLS_LOCK:
+        if any(k[0] != day for k in list(TLS_SEEN)[:1]):
+            TLS_SEEN.clear()
+        if not TLS_SEEN:
+            # A new start of this program: go on from what was written down.
+            for r in store.q("SELECT user_id, name, bytes FROM heavy_names WHERE day = ?",
+                             (day,)):
+                TLS_SEEN[(day, r["user_id"], r["name"])] = r["bytes"]
+        if key not in TLS_SEEN and len(TLS_SEEN) >= TLS_SEEN_MAX:
+            big = sorted(TLS_SEEN.items(), key=lambda x: -x[1])[:TLS_SEEN_MAX // 2]
+            TLS_SEEN.clear()
+            TLS_SEEN.update(big)
+        seen = TLS_SEEN[key] = TLS_SEEN.get(key, 0) + n
+    if seen < LEARN_BYTES or not CONSOLE_NAME.fullmatch(name) \
             or store.one("SELECT 1 FROM console_hosts WHERE name = ?", (name,)) \
             or not learnable(store, name, catalogue):
         return
     learn(store, name, "check", "carried %d MB for one customer on 443 today"
-          % (TLS_SEEN[key] // MB))
+          % (seen // MB), (game_host(name, catalogue) or ("",))[0])
+
+
+def name_state(store, name, n, catalogue):
+    """Where a name stands, for the alert: its state in console_hosts, or why
+    it has none - a port that names no host, a download that should not have
+    come here at all, no game's, not big enough yet, a sign-in or the like
+    ("keep"), or over the day's number of new ones ("wait")."""
+    if name in PORT_SERVICES:
+        return "port"
+    row = store.one("SELECT state FROM console_hosts WHERE name = ?", (name,))
+    if row and (row["state"] != "on" or console_family(name)
+                or store.setting("learn_games") != "0"):
+        return row["state"]
+    hit = covering(name, catalogue)
+    if hit and hit[1].get("section", hit[0].get("section")) == "downloads":
+        return "download"
+    if not hit or not (console_family(name) or game_host(name, catalogue)):
+        return "other"
+    if not learnable(store, name, catalogue):
+        return "keep"
+    return "small" if n < LEARN_BYTES else "wait"
+
+
+def keep_heavy(store, user_id, day, more, catalogue):
+    """Write down what a customer's day was made of once it is past
+    HEAVY_BYTES, `more` being what is about to be added to it."""
+    if store.setting("learn_downloads") == "0":
+        return
+    before = store.one("SELECT SUM(bytes) AS n FROM usage_service WHERE user_id = ? AND day = ?",
+                       (user_id, day))["n"] or 0
+    if before + more < HEAVY_BYTES:
+        return
+    with TLS_LOCK:
+        top = sorted(((k[2], n) for k, n in TLS_SEEN.items() if k[:2] == (day, user_id)),
+                     key=lambda x: -x[1])[:HEAVY_NAMES]
+    rows = [(user_id, day, name, n, name_state(store, name, n, catalogue)) for name, n in top]
+    with store.lock:
+        try:
+            store.db.execute("DELETE FROM heavy_names WHERE user_id = ? OR day <> ?",
+                             (user_id, day))
+            store.db.executemany("INSERT INTO heavy_names (user_id, day, name, bytes, state)"
+                                 " VALUES (?, ?, ?, ?, ?)", rows)
+        except Exception:
+            store.db.rollback()
+            raise
+        store.db.commit()
 
 
 def direct_checks(store):
@@ -3950,9 +4151,11 @@ def direct_checks(store):
     if store.setting("learn_downloads") == "0":
         return []
     old = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds")
+    games = store.setting("learn_games") != "0"
     return [r["name"] for r in store.q(
         "SELECT name FROM console_hosts WHERE state = 'check'"
-        " OR (state = 'blocked' AND at < ?) ORDER BY name LIMIT 20", (old,))]
+        " OR (state = 'blocked' AND at < ?) ORDER BY name", (old,))
+        if games or console_family(r["name"])][:20]
 
 
 def note_direct(store, results):
@@ -3966,21 +4169,27 @@ def note_direct(store, results):
                   "opens from Iran" if results[name] else "does not open from Iran")
 
 
-def console_hosts_cmd(store, args):
-    """`smartdns-panel --downloads [never|on NAME]`: what was learned and what
-    the exits carried, by host; and the way to take one back."""
+def console_hosts_cmd(store, args, catalogue=()):
+    """`smartdns-panel --downloads [never|on NAME | games on|off]`: what was
+    learned and what the exits carried, by host; the way to take one back;
+    and the switch for every game's but the consoles'."""
+    if len(args) == 2 and args[0] == "games" and args[1] in ("on", "off"):
+        store.set_setting("learn_games", "1" if args[1] == "on" else "0")
+        return "games: %s - the relays have it within a minute" % args[1]
     if len(args) == 2 and args[0] in ("never", "on"):
         name = args[1].strip().lower().rstrip(".")
-        svc = console_family(name)
+        svc = console_family(name) or (game_host(name, catalogue) or (None,))[0]
         if not svc or not CONSOLE_NAME.fullmatch(name):
-            return "not a console's name: %s" % name
+            return "not a console's or a game's host: %s" % name
         store.run("INSERT INTO console_hosts (name, service, at, state) VALUES (?, ?, ?, ?)"
                   " ON CONFLICT(name) DO UPDATE SET state = excluded.state",
                   (name, svc, now(), args[0]))
         return "%s: %s - the relays have it within a minute" % (name, args[0])
     if args:
-        return "usage: smartdns-panel --downloads [never|on NAME]"
-    lines = ["learning is %s" % ("off" if store.setting("learn_downloads") == "0" else "on"),
+        return "usage: smartdns-panel --downloads [never|on NAME | games on|off]"
+    lines = ["learning is %s" % ("off" if store.setting("learn_downloads") == "0" else
+                                "on for the consoles only"
+                                if store.setting("learn_games") == "0" else "on"),
              "", "learned:"]
     lines += ["  %-7s %-45s %s" % (r["state"], r["name"], r["at"][:16]) for r in store.q(
         "SELECT * FROM console_hosts ORDER BY at")] or ["  none yet"]
@@ -4194,6 +4403,7 @@ def prune_usage(store):
         store.run("DELETE FROM server_usage WHERE grain = ? AND bucket < ?", (grain, cutoff))
     cutoff = usage_buckets(now_t - timedelta(days=SERVICE_KEEP_DAYS))["1d"]
     store.run("DELETE FROM usage_service WHERE day < ?", (cutoff,))
+    store.run("DELETE FROM heavy_names WHERE day <> ?", (usage_buckets(now_t)["1d"],))
     # Today and yesterday from the five minutes first, while all of both
     # are still there; then what is past keeping.
     build_online(store, now_t)
@@ -8944,7 +9154,7 @@ def main():
     if sys.argv[1:] == ["--make-key"]:
         sys.exit(make_key())
     if sys.argv[1:2] == ["--downloads"]:
-        print(console_hosts_cmd(Store(DB), sys.argv[2:]))
+        print(console_hosts_cmd(Store(DB), sys.argv[2:], load_catalogue()))
         return
     cfg = load_config()
     os.makedirs(os.path.dirname(DB), exist_ok=True)
