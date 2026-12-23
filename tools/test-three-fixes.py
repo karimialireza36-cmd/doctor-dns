@@ -192,6 +192,32 @@ check("and nothing half-made is left beside it",
       os.listdir(os.path.dirname(rules)) == [os.path.basename(rules)],
       os.listdir(os.path.dirname(rules)))
 
+print("2b. a long answer from nft is read to its end")
+# Under pipefail, `nft ... | grep -q` fails when grep leaves at the first match
+# and nft is still writing: a closed relay was reported open, and a registered
+# address not registered - so `del` refused and left the customer let in.
+with open(os.path.join(bind, "nft")) as fh:
+    stub = fh.read()
+stub = stub.replace('print("\\n".join(lines()))',
+                    '[print(l, flush=True) for l in lines() + ["x"] * 20000]')
+stub = stub.replace('"elem": ["203.0.113.5"]',
+                    '"elem": ["10.%d.%d.%d" % (i >> 16, i >> 8 & 255, i & 255) for i in range(40000)]')
+with open(os.path.join(bind, "nft"), "w") as fh:
+    fh.write(stub)
+check("the stand-in is long now", "20000]" in stub and "40000" in stub)
+
+
+def run_acl(*args):
+    return subprocess.run(["bash", script] + list(args), capture_output=True, text=True,
+                          env=dict(os.environ, PATH=bind + ":" + os.environ["PATH"], GATE=gate),
+                          stdin=subprocess.DEVNULL)
+
+
+said = {run_acl("enforce", "status").stdout.split(" ")[0] for _ in range(5)}
+check("a closed relay is reported closed, every time", said == {"enforcing"}, said)
+said = {run_acl("usage", "10.0.0.0").returncode for _ in range(5)}
+check("a registered address is found, every time", said == {0}, said)
+
 print("3. register_ip")
 db = os.path.join(tmp, "panel.db")
 store, other = panel.Store(db), panel.Store(db)     # two connections, as two processes have
