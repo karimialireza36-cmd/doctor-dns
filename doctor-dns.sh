@@ -4309,7 +4309,7 @@ exit 0
 #    fi
 #}
 #
-#registered() { dump | cut -d"$SEP" -f1 | grep -qxF "$1"; }
+#registered() { dump | cut -d"$SEP" -f1 | grep -xF "$1" >/dev/null; }
 #
 #case "${1:-}" in
 #
@@ -4504,7 +4504,7 @@ exit 0
 #        printf '%sopen%s - nothing is being blocked\n' "$Y" "$N"
 #        ;;
 #    status)
-#        if nft list chain $TABLE gate 2>/dev/null | grep -q drop; then
+#        if nft list chain $TABLE gate 2>/dev/null | grep drop >/dev/null; then
 #            printf 'enforcing - %s address(es) allowed\n' "$(dump | grep -c .)"
 #        else
 #            printf 'open - counting only, nothing is blocked\n'
