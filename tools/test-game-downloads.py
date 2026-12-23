@@ -207,6 +207,16 @@ used(gamer, {"dl%d.epicgames.com" % i: BIG for i in range(20)})
 check("no more than %d in a day" % panel.LEARN_PER_DAY, store.one(
     "SELECT COUNT(*) AS n FROM console_hosts")["n"] == panel.LEARN_PER_DAY)
 
+fresh()
+CLOSED = ["dl%d.epicgames.com" % i for i in range(panel.LEARN_PER_DAY)]
+for n in CLOSED:
+    store.run("INSERT INTO console_hosts VALUES (?, 'epic', '2020-01-01T00:00:00+00:00', 'blocked')",
+              (n,))
+panel.note_direct(store, {n: False for n in CLOSED})
+used(gamer, {RIOT: BIG})
+check("closed ones, asked again every day, take no new one's place", state(RIOT) == "check"
+      and all(state(n) == "blocked" for n in CLOSED), state(RIOT))
+
 print("download hosts the community's lists name are not taken for something else")
 fresh()
 for n in ("cdn1.epicgames.com", "cdn3.unrealengine.com", "lvlt.cdn.ea.com", "cdn-patch.swtor.com",
@@ -262,6 +272,12 @@ used(gamer2, {"we'ird<b>name": 4 * GB, "download.epicgames.com": 5 * GB, "tiny.e
 check("a name that is no name is not kept as one", heavy(gamer2) == [
     ("download.epicgames.com", 5 * GB, "download"), ("-", 4 * GB, "other"),
     ("tiny.ea.com", 9, "small")], heavy(gamer2))
+day = panel.usage_buckets()["1d"]
+for n, want in (("rex-gvs.prod.demonware.net", "keep"), ("download9.easyanticheat.net", "keep"),
+                ("ea.com", "keep"), ("rr1.googlevideo.com", "other"), ("example.com", "other"),
+                ("dl77.epicgames.com", "wait"), (":80", "port")):
+    got = panel.name_state(store, n, BIG, CATALOGUE)
+    check("%s stands as %s" % (n, want), got == want, got)
 order = store.q("SELECT 1 FROM heavy_names h JOIN usage_service s ON s.user_id = h.user_id"
                 " AND s.day = h.day LIMIT 1")
 check("kept by the same day as the usage", bool(order))
@@ -271,9 +287,12 @@ body = body[:body.index("\ndef ")]
 check("written before the usage that raises the alert",
       0 < body.index("keep_heavy(") < body.index("INSERT INTO usage_service"))
 path = store.backup()
-check("not in a backup", sqlite3.connect(path).execute(
+check("not in the panel's backup", sqlite3.connect(path).execute(
     "SELECT COUNT(*) FROM heavy_names").fetchone()[0] == 0 and heavy(gamer))
 os.unlink(path)
+admin_src = open(os.path.join(ROOT, "templates", "smartdns-admin"), encoding="utf-8").read()
+cut = admin_src[admin_src.index('VACUUM INTO ?'):]
+check("nor in the admin panel's", 'DELETE FROM heavy_names' in cut[:900])
 store.run("UPDATE heavy_names SET day = '2020-01-01'")
 panel.prune_usage(store)
 check("gone once the day is over", heavy(gamer) == [] and heavy(gamer2) == [])
