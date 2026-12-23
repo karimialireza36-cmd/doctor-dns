@@ -3296,6 +3296,11 @@ exit 0
 #        "GET:"  1;
 #        default 0;
 #    }
+#    # Only the token, never the decoded $uri: see relay-nginx.conf.
+#    map $uri $doh_setup_tail {
+#        "~^/dns-query/(?<doh_t>[A-Za-z0-9_-]{1,64})$"  "/$doh_t";
+#        default "/";
+#    }
 #    # The DoH server, on loopback: the stream on 443 hands it this machine's
 #    # own name, and nothing reaches 443 that the gate has not let through.
 #    server {
@@ -3307,7 +3312,7 @@ exit 0
 #
 #        location /dns-query {
 #            if ($doh_browser) {
-#                return 302 https://__DOH_HOST__:8443/doh-setup$uri;
+#                return 302 https://__DOH_HOST__:8443/doh-setup$doh_setup_tail;
 #            }
 #            proxy_pass http://127.0.0.1:8055;
 #            proxy_http_version 1.1;
@@ -3826,6 +3831,14 @@ exit 0
 #        "GET:"  1;
 #        default 0;
 #    }
+#    # The token on the end of a DoH address, and nothing else, for the setup
+#    # page's redirect. $uri itself is decoded, so a %0d%0a in the address
+#    # became a real line break in the Location header and wrote headers of the
+#    # sender's choosing - a cookie on this domain, for one.
+#    map $uri $doh_setup_tail {
+#        "~^/dns-query/(?<doh_t>[A-Za-z0-9_-]{1,64})$"  "/$doh_t";
+#        default "/";
+#    }
 #
 #    # The DoH server, on loopback: the stream on 443 is the only way in, so
 #    # nothing reaches it that the gate has not already let through.
@@ -3841,7 +3854,7 @@ exit 0
 #            # pasting it in the wrong box - wants the setup page, not an error about a
 #            # missing query. A DoH client always sends dns= or POSTs.
 #            if ($doh_browser) {
-#                return 302 https://__DOH_HOST__:8443/doh-setup$uri;
+#                return 302 https://__DOH_HOST__:8443/doh-setup$doh_setup_tail;
 #            }
 #            proxy_pass http://127.0.0.1:8055;
 #            proxy_http_version 1.1;
