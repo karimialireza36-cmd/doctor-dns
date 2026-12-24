@@ -3393,10 +3393,16 @@ exit 0
 #    # skin, shipped with the game, showed fine. Forwarded, the same chunk comes
 #    # back 200 with its full body (230942 bytes, PS5 in Tehran, November 2026).
 #    # Only the CDN under cdn.callofduty.com - not callofduty.com itself.
+#    #
+#    # A Nintendo Switch joining a network asks ctest.cdn.nintendo.net for one
+#    # page over plain HTTP, a Switch 2 ctest.p01.ctest.srv.nintendo.net, and
+#    # wants Nintendo's own answer; given a redirect it says there is no
+#    # internet (upstream issue #50). The speed test is beside the first.
+#    # Nothing else of Nintendo's is asked for on 80.
 #    server {
 #        listen 80;
 #        listen [::]:80;
-#        server_name ~^.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com)$;
+#        server_name ~^.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com|(cdn|ctest\.srv)\.nintendo\.net)$;
 #        access_log syslog:server=127.0.0.1:18514,nohostname,tag=console console if=$console_bulk;
 #        # The relays this exit serves, one allow line each: written by the
 #        # installer and rewritten by the admin panel when a relay is added
@@ -15644,7 +15650,7 @@ exit 0
 #
 #
 ## The names the exit forwards on port 80: its server_name there, the same.
-#CONSOLE_HTTP = re.compile(r"^.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com)$")
+#CONSOLE_HTTP = re.compile(r"^.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com|(cdn|ctest\.srv)\.nintendo\.net)$")
 #
 #
 #def check_host(host, address=None):
@@ -27475,7 +27481,7 @@ exit 0
 #
 #
 ## The names the exit forwards on port 80: its server_name there, the same.
-#CONSOLE_HTTP = re.compile(r"^.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com)$")
+#CONSOLE_HTTP = re.compile(r"^.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com|(cdn|ctest\.srv)\.nintendo\.net)$")
 #
 #
 #def check_host(host, address=None):
