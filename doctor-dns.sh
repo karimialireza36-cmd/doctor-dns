@@ -2062,7 +2062,10 @@ if is_relay; then
     # every rule; rebuilding the table on every run would throw away the
     # allowlist and everybody's usage along with it.
     if [ "$NFT_CHANGED" = 1 ] || ! nft list table inet smartdns >/dev/null 2>&1; then
-        [ -x /usr/local/bin/smartdns-acl ] && /usr/local/bin/smartdns-acl save 2>/dev/null
+        # Saving fails when the table is missing - which is half of why this
+        # branch runs. Under set -e that failure, its message thrown away,
+        # used to end the whole install right here without a word.
+        { [ -x /usr/local/bin/smartdns-acl ] && /usr/local/bin/smartdns-acl save 2>/dev/null; } || true
         nft delete table inet smartdns 2>/dev/null || true
         nft -f /etc/nftables.d/10-smartdns.conf || die "nft rejected the ruleset"
         # Structure first, then whoever was registered before it, then the
@@ -2780,7 +2783,8 @@ if is_relay; then
     # Two things, not one. A domain we do not route has to answer, and has to
     # answer with somebody else's address. Counting its records was wrong:
     # example.com has more than one, and how many is not ours to assert.
-    unrouted="$(dig +short +time=3 @127.0.0.1 example.com A 2>/dev/null)"
+    # dig leaves with 9 when nobody answers, which is for the check to say.
+    unrouted="$(dig +short +time=3 @127.0.0.1 example.com A 2>/dev/null || true)"
     check "an unrouted domain still resolves" \
           "$([ -n "$unrouted" ] && echo yes || echo no)" "yes"
     # example.com is the sentinel because it is stable and nobody needs it
